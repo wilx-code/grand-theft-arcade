@@ -8,6 +8,30 @@ let scopeImages: Image[] = [
     assets.image`rifleScope`,
     assets.image`heavyRifleScope`
 ]
+// ---------- PLAYER POSTURE ----------
+
+let posture = 0
+
+// 0 = Standing
+// 1 = Crouching
+// 2 = Crawling
+
+let crouchSpeed = 1.5
+let crawlSpeed = 0.8
+
+let standingEyeHeight = 27
+let crouchingEyeHeight = 17
+let crawlingEyeHeight = 6
+
+let lastC = false
+let lastX = false
+let damageIndicatorEnd = 0
+let damageSourceX = 0
+let damageSourceZ = 0
+
+let damageIndicatorDuration = 1500
+let damageIndicatorRadius = 38
+let damageIndicatorSize = 8
 let renderDistance = 500
 let scoped = false
 let lastRightClick = false
@@ -92,12 +116,20 @@ let firstMouseMove = true
 let playerY = 0
 let velocityY = 0
 let gravity = 0.45
-let jumpStrength = 5
+let jumpStrength = 3
 let grounded = true
 let cameraFollowY = 0
 let playerX = 0
 let playerZ = 0
 let playerYaw = 0
+// Camera recoil and third-person free look
+let cameraRecoil = 0
+let cameraRecoilReturn = 0.15
+let weaponRecoil = [0.035, 0.018, 0.055, 0.1]
+let playerTurnSpeed = 0.2
+let freeLook = false
+let freeLookReturning = false
+let orbitReturnSpeed = 0.12
 let walkCycle = 0
 let walking = false
 let playerRadius = 7
@@ -226,15 +258,16 @@ function triangle(
 ) {
     list.push(new Face([a, b, c], color))
 }
-controller.A.onEvent(
-    ControllerButtonEvent.Pressed,
+browserEvents.Space.onEvent(
+    browserEvents.KeyEvent.Pressed,
     function () {
-        if (grounded && !inCar) {
+        if (grounded && !inCar && posture == 0) {
             velocityY = jumpStrength
             grounded = false
         }
     }
 )
+
 function updateJump() {
     let groundHeight = getGroundHeight(
         playerX, playerZ, playerY
@@ -723,10 +756,116 @@ function playerPart(
 function drawPlayer() {
     let model: Face[] = []
 
+    if (posture == 1) {
+        let crouchStride = 0
+        let liftLeft = 0
+        let liftRight = 0
+        let bodyBob = 0
+        if (walking) {
+            crouchStride = Math.sin(walkCycle) * 3.5
+            liftLeft = Math.max(0, Math.cos(walkCycle)) * 2.5
+            liftRight = Math.max(0, -Math.cos(walkCycle)) * 2.5
+            bodyBob = Math.abs(Math.sin(walkCycle)) * 0.6
+        }
+        // Both knees remain bent at rest; alternating steps while moving.
+        playerPart(model, -3, 4, 2 + crouchStride * 0.5, 4, 5, 8, 8, 12, 8)
+        playerPart(model, -3, liftLeft, 2 + crouchStride, 4, 5, 5, 8, 12, 8)
+        playerPart(model, -3, liftLeft, 4 + crouchStride, 4, 2, 5, 15, 12, 11)
+        playerPart(model, 3, 4, 2 - crouchStride * 0.5, 4, 5, 8, 8, 12, 8)
+        playerPart(model, 3, liftRight, 2 - crouchStride, 4, 5, 5, 8, 12, 8)
+        playerPart(model, 3, liftRight, 4 - crouchStride, 4, 2, 5, 15, 12, 11)
+
+        // Upright torso
+        playerPart(model, 0, 7 + bodyBob, 0,
+            10, 9, 7, 2, 3, 3)
+
+        // Left arm
+        playerPart(model, -6, 10 + bodyBob, 4,
+            3, 4, 8, 2, 3, 3)
+
+        // Right arm
+        playerPart(model, 6, 10 + bodyBob, 4,
+            3, 4, 8, 2, 3, 3)
+
+        // Head
+        playerPart(model, 0, 16 + bodyBob, 1,
+            8, 8, 8, 4, 14, 5)
+
+        // Hair
+        playerPart(model, 0, 24 + bodyBob, 1,
+            8, 2, 8, 14, 15, 15)
+        // Gun pushed forward in both hands
+        if (gunEquipped && !inCar) {
+            playerPart(model, 7, 12 + bodyBob, 9,
+                3, 3, weaponLengths[weaponIndex],
+                15, 12, 11)
+
+            playerPart(model, 7, 10 + bodyBob, 5,
+                3, 4, 4, 15, 15, 12)
+        }
+
+        for (let face of model) {
+            queueFace(face)
+        }
+
+        return
+    }
+
+    if (posture == 2) {
+        let stride = 0
+        if (walking) {
+            stride = Math.sin(walkCycle) * 3
+        }
+
+        // Horizontal torso
+        playerPart(model, 0, 1, 0,
+            10, 6, 12, 2, 3, 3)
+
+        // Legs
+        playerPart(model, -2.5, 0, -11 + stride,
+            4, 4, 10, 8, 12, 8)
+
+        playerPart(model, 2.5, 0, -11 - stride,
+            4, 4, 10, 8, 12, 8)
+
+        // Crawling arms
+        playerPart(model, -7, 0, 5 - stride,
+            3, 4, 10, 2, 3, 3)
+
+        playerPart(model, 7, 0, 5 + stride,
+            3, 4, 10, 2, 3, 3)
+
+        // Head and hair
+        playerPart(model, 0, 2, 10,
+            8, 7, 8, 4, 14, 5)
+
+        playerPart(model, 0, 9, 10,
+            8, 2, 8, 14, 15, 15)
+
+        if (gunEquipped) {
+            playerPart(model, 6, 2, 16,
+                3, 3, weaponLengths[weaponIndex],
+                15, 12, 11)
+        }
+
+        for (let face of model) {
+            queueFace(face)
+        }
+
+        return
+    }
+
+
+    // Standing walk and sprint animation
     let stride = 0
+    let strideLength = 3
+
+    if (browserEvents.Shift.isPressed()) {
+        strideLength = 7
+    }
 
     if (walking) {
-        stride = Math.sin(walkCycle) * 3
+        stride = Math.sin(walkCycle) * strideLength
     }
 
     // Legs
@@ -852,18 +991,21 @@ function updatePlayer() {
     forward /= length
     sideways /= length
 
-    // Movement relative to camera direction
-    let dx =
-        Math.sin(cameraYaw) * forward +
-        Math.cos(cameraYaw) * sideways
-
-    let dz =
-        Math.cos(cameraYaw) * forward -
-        Math.sin(cameraYaw) * sideways
+    // Keep moving relative to the body during free look.
+    let movementYaw = cameraYaw
+    if (freeLook || freeLookReturning) {
+        movementYaw = playerYaw
+    }
+    let dx = Math.sin(movementYaw) * forward + Math.cos(movementYaw) * sideways
+    let dz = Math.cos(movementYaw) * forward - Math.sin(movementYaw) * sideways
 
     let speed = moveSpeed
 
-    if (browserEvents.Shift.isPressed()) {
+    if (posture == 1) {
+        speed = crouchSpeed
+    } else if (posture == 2) {
+        speed = crawlSpeed
+    } else if (browserEvents.Shift.isPressed()) {
         speed = sprintSpeed
     }
 
@@ -879,7 +1021,6 @@ function updatePlayer() {
         playerZ = newZ
     }
 
-    playerYaw = Math.atan2(dx, dz)
     walkCycle += 0.35 * (speed / moveSpeed)
 }
 
@@ -900,7 +1041,9 @@ browserEvents.onMouseMove(function (x, y) {
         sensitivity *= scopeSensitivity[weaponIndex]
     }
 
-    targetYaw += dx * sensitivity
+    if (!freeLookReturning || browserEvents.Shift.isPressed()) {
+        targetYaw += dx * sensitivity
+    }
     targetPitch += dy * sensitivity * 0.6
     targetPitch = Math.max(-1.4, Math.min(1.4, targetPitch))
     lastMouseX = x
@@ -927,6 +1070,40 @@ browserEvents.onEvent(
 
 // ---------- CAMERA FOLLOW ----------
 
+function shortestAngle(angle: number): number {
+    while (angle > Math.PI) angle -= Math.PI * 2
+    while (angle < -Math.PI) angle += Math.PI * 2
+    return angle
+}
+
+function updateFreeLook() {
+    if (firstPerson || inCar || scoped) {
+        freeLook = false
+        freeLookReturning = false
+        return
+    }
+    if (browserEvents.Alt.isPressed()) {
+        freeLook = true
+        freeLookReturning = false
+    } else if (freeLook) {
+        freeLook = false
+        freeLookReturning = true
+    }
+    if (freeLookReturning) {
+        targetYaw += shortestAngle(playerYaw - targetYaw) * orbitReturnSpeed
+        if (Math.abs(shortestAngle(playerYaw - targetYaw)) < 0.02 &&
+            Math.abs(shortestAngle(playerYaw - cameraYaw)) < 0.03) {
+            targetYaw += shortestAngle(playerYaw - targetYaw)
+            freeLookReturning = false
+        }
+    }
+}
+
+function updatePlayerRotation() {
+    if (inCar || freeLook || freeLookReturning) return
+    playerYaw += shortestAngle(cameraYaw - playerYaw) * playerTurnSpeed
+}
+
 function updateCamera() {
     if (inCar) {
         if (
@@ -947,8 +1124,11 @@ function updateCamera() {
             targetYaw += angleDiff * carCameraReturnSpeed
         }
     }
-    cameraYaw += (targetYaw - cameraYaw) * 0.3
-    cameraPitch += (targetPitch - cameraPitch) * 0.3
+    cameraYaw += shortestAngle(targetYaw - cameraYaw) * 0.3
+    let recoilPitch = Math.max(-1.4, Math.min(1.4, targetPitch - cameraRecoil))
+    cameraPitch += (recoilPitch - cameraPitch) * 0.3
+    cameraRecoil *= 1 - cameraRecoilReturn
+    if (cameraRecoil < 0.001) cameraRecoil = 0
 
     cameraDistance +=
         (targetCameraDistance - cameraDistance) * 0.3
@@ -969,7 +1149,6 @@ function updateCamera() {
             cameraZ = playerZ
             cameraY = playerY + eyeHeight
 
-            playerYaw = cameraYaw
         }
     } else {
         let horizontalDistance =
@@ -981,7 +1160,11 @@ function updateCamera() {
         cameraZ =
             playerZ - cosYaw * horizontalDistance
 
-        let followHeight = inCar ? 20 : 16
+        let followHeight = inCar ? 20 : eyeHeight - 11
+
+        if (!inCar) {
+            followHeight = Math.max(4, followHeight)
+        }
 
         cameraY =
             cameraFollowY + followHeight +
@@ -1134,6 +1317,7 @@ function renderWorld() {
     canvas.drawLine(80, 58, 80, 62, 1)
     drawFirstPersonGun()
     drawCombatHUD()
+    drawDamageIndicator()
 }
 
 function carPart(
@@ -1866,7 +2050,7 @@ function shootGun() {
     let startX =
         playerX + Math.sin(cameraYaw) * 5
 
-    let startY = playerY + 24
+    let startY = playerY + eyeHeight - 3
 
     let startZ =
         playerZ + Math.cos(cameraYaw) * 5
@@ -1915,7 +2099,7 @@ function shootGun() {
         45
     ))
 
-    playerYaw = cameraYaw
+    cameraRecoil = Math.min(0.25, cameraRecoil + weaponRecoil[weaponIndex])
 
     recoil = 5
     muzzleFlash = 3
@@ -2106,9 +2290,16 @@ function updateBullets() {
                     Math.abs(b.x - playerX) < 7 &&
                     Math.abs(b.z - playerZ) < 7 &&
                     b.y >= playerY &&
-                    b.y <= playerY + 31
+                    b.y <= playerY + getPlayerHeight()
                 ) {
                     playerHealth -= b.damage
+
+                    damageSourceX = b.x - b.vx * 100
+                    damageSourceZ = b.z - b.vz * 100
+
+                    damageIndicatorEnd =
+                        game.runtime() + damageIndicatorDuration
+
                     hit = true
                 }
             }
@@ -2142,7 +2333,7 @@ function updateBullets() {
 }
 function npcShoot(npc: NPC3D) {
     let dx = playerX - npc.x
-    let dy = playerY + 19 - 19
+    let dy = playerY + getPlayerHeight() * 0.65 - 19
     let dz = playerZ - npc.z
 
     let length = Math.sqrt(
@@ -2641,6 +2832,8 @@ createNPCs()
 updateCamera()
 game.onUpdateInterval(33, function () {
     updateCarInteraction()
+    updatePosture()
+    updateFreeLook()
     if (inCar) {
         let oldX = carX
         let oldZ = carZ
@@ -2652,6 +2845,7 @@ game.onUpdateInterval(33, function () {
     }
     updateNPCs()
     updateCamera()
+    updatePlayerRotation()
     updateGun()
     updateBullets()
     updateLoot()
@@ -2683,4 +2877,96 @@ function exitScope() {
     scoped = false
     targetCameraDistance = savedCameraDistance
     firstPerson = savedFirstPerson
+}
+function drawDamageIndicator() {
+    let remaining =
+        damageIndicatorEnd - game.runtime()
+
+    if (remaining <= 0) {
+        return
+    }
+
+    let dx = damageSourceX - playerX
+    let dz = damageSourceZ - playerZ
+
+    let angle = Math.atan2(dx, dz) - cameraYaw
+
+    let sx = Math.sin(angle)
+    let sy = -Math.cos(angle)
+
+    let x = 80 + sx * damageIndicatorRadius
+    let y = 60 + sy * damageIndicatorRadius
+
+    let size = damageIndicatorSize
+    let color = remaining > 400 ? 2 : 4
+
+    let tipX = x + sx * size
+    let tipY = y + sy * size
+
+    let leftX = x - sx * size / 2 - sy * size
+    let leftY = y - sy * size / 2 + sx * size
+
+    let rightX = x - sx * size / 2 + sy * size
+    let rightY = y - sy * size / 2 - sx * size
+
+    for (let i = -1; i <= 1; i++) {
+        canvas.drawLine(
+            Math.round(leftX) + i,
+            Math.round(leftY),
+            Math.round(tipX) + i,
+            Math.round(tipY),
+            color
+        )
+
+        canvas.drawLine(
+            Math.round(rightX) + i,
+            Math.round(rightY),
+            Math.round(tipX) + i,
+            Math.round(tipY),
+            color
+        )
+    }
+}
+function updatePosture() {
+    let pressingC = browserEvents.C.isPressed()
+    let pressingX = browserEvents.Z.isPressed()
+
+    if (inCar) {
+        posture = 0
+    } else if (grounded) {
+
+        if (pressingC && !lastC) {
+            posture = posture == 1 ? 0 : 1
+        }
+
+        if (pressingX && !lastX) {
+            posture = posture == 2 ? 0 : 2
+        }
+    }
+
+    lastC = pressingC
+    lastX = pressingX
+
+    let targetEyeHeight = standingEyeHeight
+
+    if (posture == 1) {
+        targetEyeHeight = crouchingEyeHeight
+    }
+
+    if (posture == 2) {
+        targetEyeHeight = crawlingEyeHeight
+    }
+
+    eyeHeight += (targetEyeHeight - eyeHeight) * 0.25
+}
+function getPlayerHeight(): number {
+    if (posture == 1) {
+        return 27
+    }
+
+    if (posture == 2) {
+        return 11
+    }
+
+    return 31
 }
