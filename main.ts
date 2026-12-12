@@ -4,29 +4,6 @@
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /* ========================================
    MAKECODE ARCADE - THIRD PERSON 3D ENGINE
    Requires: browser-events
@@ -125,8 +102,24 @@ let carHomeZ = carZ
 let carHomeYaw = carYaw
 let fullMapOpen = false
 let lastMapKey = false
+let mapCenterX = 0
+let mapCenterZ = 0
+let mapZoom = 1
+let mapMouseX = 80
+let mapMouseY = 60
+let mapLeft = false
+let mapRight = false
+let mapDragged = false
+let mapDragX = 0
+let mapDragY = 0
+let waypointSet = false
+let waypointX = 0
+let waypointZ = 0
+let mapMouseBlocked = false
 
 let carSpeed = 0
+// Actual movement per simulation tick, independent of commanded speed.
+let measuredVehicleSpeed = 0
 let carMaxSpeed = 12
 let carReverseSpeed = 3.5
 let carAcceleration = 0.05
@@ -152,22 +145,35 @@ let cameraPitch = 0.35
 let cameraYaw = 0
 let targetPitch = 0.35
 let targetYaw = 0
-let mapSize = 10000
+let mapSize = 20000
 let detailedSceneryDistance = 250
 let distantSceneryDistance = 1500
 let distantSceneryAltitude = 120
 let npcSimulationDistance = 650
+let militaryRespawnDelay = 60000
+let towerGuardRange = 1200
 let minimapWorldSpan = 2000
-let runwayX = -1250
-let runwayZ = -1000
-let runwayLength = 800
-let runwayWidth = 90
+// Relocate the entire airport complex to the open southwest map area.
+let runwayX = -4150
+let runwayZ = -2900
+let aircraftModelScale = 1.6
+let runwayLength = 2500
+let runwayWidth = 320
+let apronInnerX = 160
+let apronOuterX = 780
+let apronSouthZ = -1050
+let apronNorthZ = 650
+let aircraftParkingX = 520
 let airstripRoadStartZ = -460
 let airstripRoadWidth = 40
 let airstripRoadSection = 100
+let militaryBaseX = runwayX + 1120
+let militaryBaseZ = runwayZ + 950
+let militaryBaseW = 540
+let militaryBaseD = 400
 function airstripRoadRoute(): Vec2[] {
-    let accessX = runwayX + 70
-    return [new Vec2(0, airstripRoadStartZ), new Vec2(accessX, airstripRoadStartZ), new Vec2(accessX, runwayZ - 270)]
+    let accessX = runwayX + 820
+    return [new Vec2(0, airstripRoadStartZ), new Vec2(accessX, airstripRoadStartZ), new Vec2(accessX, runwayZ - 1050), new Vec2(runwayX + apronOuterX, runwayZ - 1050)]
 }
 
 let wallSubdivisionSize = 60
@@ -197,8 +203,8 @@ let civilianPanicDuration = 8000
 let civilianRunSpeed = 3.5
 let grounded = true
 let cameraFollowY = 0
-let playerX = -1225
-let playerZ = -1330
+let playerX = runwayX + aircraftParkingX + 120
+let playerZ = runwayZ + 300
 let playerYaw = 0
 // Camera recoil and third-person free look
 let cameraRecoil = 0
@@ -249,6 +255,11 @@ class Bullet3D {
 }
 
 class NPC3D {
+    public weaponClass = 0
+    public military = false
+    public towerGuard = false
+    public platformY = 0
+    public patrolIndex = 0
     public encounterTarget = -1
     public encounterEnd = 0
     public nextEncounter = 0
@@ -294,6 +305,7 @@ class Vec2 {
 
 class Face {
     public lodManaged = false
+    public hillTerrain = false
     constructor(
         public vertices: Vec3[],
         public color: number
@@ -301,6 +313,14 @@ class Face {
 }
 
 class RenderFace {
+    public invA = 0
+    public invB = 0
+    public invC = 0
+    public depthValid = false
+    public minX = 0
+    public maxX = 159
+    public minY = 0
+    public maxY = 119
     constructor(
         public points: Vec2[],
         public color: number,
@@ -513,7 +533,8 @@ function subdividedQuad(list: Face[], a: Vec3, b: Vec3,
     let hz = d.z - a.z
     let size = Math.max(5, wallSubdivisionSize)
     let cols = Math.max(1, Math.ceil(Math.sqrt(wx * wx + wy * wy + wz * wz) / size))
-    let rows = Math.max(1, Math.ceil(Math.sqrt(hx * hx + hy * hy + hz * hz) / size))
+    let ox = c.x - b.x, oy = c.y - b.y, oz = c.z - b.z
+    let rows = Math.max(1, Math.ceil(Math.max(Math.sqrt(hx * hx + hy * hy + hz * hz), Math.sqrt(ox * ox + oy * oy + oz * oz)) / size))
     for (let i = 0; i < cols; i++) {
         for (let j = 0; j < rows; j++) {
             quad(list,
@@ -596,7 +617,7 @@ function drawSceneryLOD() {
         let dx = obj.x - cameraX, dy = obj.y - cameraY, dz = obj.z - cameraZ
         let distance = Math.sqrt(dx * dx + dy * dy + dz * dz) - obj.radius
         if (distance > far) continue
-        let detailed = distance <= detailedSceneryDistance
+        let detailed = distance <= detailedSceneryDistance && !bombViewFarDetail()
         activeRenderDistance = detailed ? normalDistance : far
         if (!sphereVisible(obj.x, obj.y, obj.z, obj.radius)) continue
         let faces = detailed ? obj.detail : obj.proxy
@@ -606,43 +627,90 @@ function drawSceneryLOD() {
 }
 
 let minimumBuildingHeight = 55
-function building(
-    x: number, z: number,
-    w: number, h: number, d: number
-) {
-    // Keep short buildings taller than the standing player; all geometry and collision share this height.
+let rooftopPadX = -145
+let rooftopPadZ = -85
+let rooftopPadHeight = 424
+function roofMark(list: Face[], x: number, y: number, z: number, w: number, d: number, color: number) {
+    quad(list, vertex(x - w / 2, y, z - d / 2), vertex(x + w / 2, y, z - d / 2), vertex(x + w / 2, y, z + d / 2), vertex(x - w / 2, y, z + d / 2), color)
+}
+function towerPad(list: Face[]) {
+    let x = rooftopPadX, z = rooftopPadZ, y = rooftopPadHeight
+    // Tile the actual roof: no overlapping decals or underlying roof face.
+    let xs = [-55, -44.5, -41.5, -41, -37, -18, -12, 12, 18, 37, 41, 41.5, 44.5, 55]
+    let zs = [-55, -44.5, -41.5, -41, -37, -22, -3, 3, 22, 37, 41, 41.5, 44.5, 55]
+    for (let i = 0; i < xs.length - 1; i++) {
+        let runStart = 0, runColor = -1
+        for (let j = 0; j < zs.length - 1; j++) {
+            let a = (xs[i] + xs[i + 1]) / 2, b = (zs[j] + zs[j + 1]) / 2
+            let ax = Math.abs(a), bz = Math.abs(b)
+            let color = 15
+            if ((ax >= 41.5 && ax <= 44.5 && bz <= 43) || (bz >= 41.5 && bz <= 44.5 && ax <= 44.5)) color = 5
+            if ((ax >= 12 && ax <= 18 && bz <= 22) || (ax <= 12 && bz <= 3)) color = 1
+            if (ax >= 37 && ax <= 41 && bz >= 37 && bz <= 41) color = 7
+            if (color != runColor) {
+                if (runColor >= 0) roofMark(list, x + a, y, z + (zs[runStart] + zs[j]) / 2, xs[i + 1] - xs[i], zs[j] - zs[runStart], runColor)
+                runStart = j; runColor = color
+            }
+            if (j == zs.length - 2) roofMark(list, x + a, y, z + (zs[runStart] + zs[j + 1]) / 2, xs[i + 1] - xs[i], zs[j + 1] - zs[runStart], runColor)
+        }
+    }
+}
+function towerRoofSides(list: Face[], x: number, z: number, w: number, d: number, y: number, color: number) {
+    let a = vertex(x - w / 2, y - 4, z - d / 2), b = vertex(x + w / 2, y - 4, z - d / 2)
+    let c = vertex(x + w / 2, y - 4, z + d / 2), e = vertex(x - w / 2, y - 4, z + d / 2)
+    let aa = vertex(a.x, y, a.z), bb = vertex(b.x, y, b.z), cc = vertex(c.x, y, c.z), ee = vertex(e.x, y, e.z)
+    quad(list, a, b, bb, aa, color); quad(list, b, c, cc, bb, color)
+    quad(list, c, e, ee, cc, color); quad(list, e, a, aa, ee, color)
+}
+function facadePanel(x: number, z: number, w: number, d: number, face: number, a: number, b: number, y0: number, y1: number, color: number) {
+    let ax = face % 2 == 0 ? x - w / 2 + a : x + (face == 1 ? w / 2 : -w / 2)
+    let bx = face % 2 == 0 ? x - w / 2 + b : ax
+    let az = face % 2 == 0 ? z + (face == 0 ? -d / 2 : d / 2) : z - d / 2 + a
+    let bz = face % 2 == 0 ? az : z - d / 2 + b
+    quad(world, vertex(ax, y0, az), vertex(bx, y0, bz), vertex(bx, y1, bz), vertex(ax, y1, az), color)
+}
+function building(x: number, z: number, w: number, h: number, d: number, style: number = 0) {
     h = Math.max(minimumBuildingHeight, h)
     let base = Math.max(0, hillSurface(x, z))
     let start = world.length
-    addBox(world, x, base, z, w, h, d,
-        0, 13, 11, 1)
-
-    // Roof
-    addBox(world, x, base + h, z,
-        w + 4, 4, d + 4,
-        0, 2, 14, 2)
-
-    // Door
-    addBox(world,
-        x, base, z - d / 2 - 0.5,
-        14, 34, 1,
-        0, 15, 15, 15)
-
-    // Windows
-    for (let i = -1; i <= 1; i += 2) {
-        addBox(world,
-            x + i * w / 3,
-            base + h * 0.55,
-            z - d / 2 - 0.5,
-            9, 10, 1,
-            0, 9, 8, 9)
+    // 0 residential, 1 office, 2 warehouse, 3 apartment, 4 rooftop tower.
+    let wall = style == 1 || style == 4 ? 13 : style == 2 ? 12 : style == 3 ? 4 : 13
+    let side = style == 1 || style == 4 ? 12 : style == 2 ? 11 : style == 3 ? 14 : 11
+    let roof = style == 4 ? 15 : style == 0 ? 2 : 12
+    // A tiled facade replaces overlapping window boxes. All panels are coplanar.
+    let floors = style == 2 || style == 0 ? 1 : Math.max(2, Math.ceil(h / 48))
+    for (let face = 0; face < 4; face++) {
+        let span = face % 2 == 0 ? w : d
+        for (let f = 0; f < floors; f++) {
+            let low = base + h * f / floors, high = base + h * (f + 1) / floors
+            let color = face % 2 == 0 ? wall : side
+            let windowLow = low + (high - low) * 0.35, windowHigh = low + (high - low) * 0.7
+            if (style == 2 || (style == 0 && face != 0)) {
+                facadePanel(x, z, w, d, face, 0, span, low, high, color)
+            } else {
+                facadePanel(x, z, w, d, face, 0, span, low, windowLow, color)
+                facadePanel(x, z, w, d, face, 0, span, windowHigh, high, color)
+                let margin = span * 0.15
+                facadePanel(x, z, w, d, face, 0, margin, windowLow, windowHigh, color)
+                facadePanel(x, z, w, d, face, margin, span - margin, windowLow, windowHigh, style == 0 ? 8 : 15)
+                facadePanel(x, z, w, d, face, span - margin, span, windowLow, windowHigh, color)
+            }
+        }
     }
-
+    if (style == 4) towerRoofSides(world, x, z, w, d, base + h + 4, side)
+    else addBox(world, x, base + h, z, w, 4, d, 0, roof, side, roof)
+    // One flat door decal, not a six-face box.
+    let doorW = style == 2 ? w * 0.55 : 14
+    quad(world, vertex(x - doorW / 2, base, z - d / 2 - 0.6), vertex(x + doorW / 2, base, z - d / 2 - 0.6), vertex(x + doorW / 2, base + 34, z - d / 2 - 0.6), vertex(x - doorW / 2, base + 34, z - d / 2 - 0.6), 15)
     let solid = new Solid(x, z, w, d, base + h + 4)
-    obstacles.push(solid)
-    buildingSolids.push(solid)
-    let obj = new SceneryLOD(x, base + (h + 4) / 2, z, Math.sqrt((w + 4) * (w + 4) + (h + 4) * (h + 4) + (d + 4) * (d + 4)) / 2)
-    addBox(obj.proxy, x, base, z, w, h + 4, d, 0, 13, 11, 2)
+    obstacles.push(solid); buildingSolids.push(solid)
+    let obj = new SceneryLOD(x, base + (h + 4) / 2, z, Math.sqrt(w * w + (h + 4) * (h + 4) + d * d) / 2)
+    addBox(obj.proxy, x, base, z, w, h + 4, d, 0, wall, side, roof)
+    if (style == 4) {
+        rooftopPadHeight = base + h + 4
+        obj.proxy.removeAt(4) // remove the original overlapping top face
+        towerPad(world); towerPad(obj.proxy)
+    }
     registerScenery(obj, start)
 }
 
@@ -900,18 +968,43 @@ function drawHelipad() {
     renderQueue = []
 }
 
+function createMilitaryArea() {
+    for (let side of [-1, 1]) {
+        let x = militaryBaseX - 250
+        let z = militaryBaseZ + side * 180
+        mapWall(x, z, 24, 24, 74, 11)
+        mapRoof(x, z, 46, 46, 74, 4, 12)
+        mapRoof(x, z, 50, 50, 115, 4, 13)
+        for (let a of [-1, 1]) {
+            for (let b of [-1, 1]) addBox(world, x + a * 20, 78, z + b * 20, 4, 37, 4, 0, 11, 11, 12)
+        }
+    }
+
+    // Walls, a wide western entrance, and buildings outside driving lanes.
+    mapWall(militaryBaseX, militaryBaseZ - 200, 540, 8, 42, 11)
+    mapWall(militaryBaseX, militaryBaseZ + 200, 540, 8, 42, 11)
+    mapWall(militaryBaseX + 270, militaryBaseZ, 8, 400, 42, 11)
+    for (let side of [-1, 1]) mapWall(militaryBaseX - 270, militaryBaseZ + side * 145, 8, 110, 42, 11)
+    building(militaryBaseX + 190, militaryBaseZ - 120, 100, 55, 85, 2)
+    building(militaryBaseX + 190, militaryBaseZ + 120, 100, 55, 85, 2)
+    building(militaryBaseX - 180, militaryBaseZ + 145, 70, 70, 50, 3)
+    crate(militaryBaseX + 185, militaryBaseZ + 10, 20)
+    tree(militaryBaseX + 310, militaryBaseZ - 175)
+
+}
+
 function createWorld() {
     // Buildings
     building(-90, 120, 55, 65, 60)
-    building(105, 155, 70, 200, 55)
-    building(-145, -85, 60, 400, 65)
+    building(105, 155, 70, 200, 55, 1)
+    building(rooftopPadX, rooftopPadZ, 110, 420, 110, 4)
     building(150, -100, 55, 60, 65)
     building(190, 270, 95, 70, 55)
-    building(-350, 180, 100, 85, 80)
+    building(-350, 180, 100, 85, 80, 3)
     building(330, 220, 85, 65, 100)
     building(-340, -240, 90, 110, 90)
-    building(340, -220, 200, 70, 150)
-    building(150, 400, 100, 90, 70)
+    building(340, -220, 200, 70, 150, 2)
+    building(150, 400, 100, 90, 70, 3)
 
     // Crates
     crate(60, 65, 19)
@@ -947,11 +1040,13 @@ function createWorld() {
     // Parachute crate beside the helipad, outside the landing surface.
     supplyCaches.push(new SupplyCache(195, -440, 3, 0))
     // Airfield parachute crate beside the southern runway staging area.
-    supplyCaches.push(new SupplyCache(runwayX + runwayWidth / 2 + 15, runwayZ - 330, 3, 0))
+    for (let offset of [300, -200, -700]) {
+        supplyCaches.push(new SupplyCache(runwayX + aircraftParkingX + 120, runwayZ + offset, 3, 0))
+    }
 
     // Stunt ramps
-    addRamp(-40, -220, 60, 100, 30, 0)
-    addRamp(230, -20, 50, 60, 26, 2)
+    addRamp(-225, -245, 60, 100, 30, 0)
+    addRamp(355, 65, 50, 60, 26, 2)
     addRamp(-260, 260, 70, 110, 34, 1)
     // Crouch-only maintenance passage and crawl-only drainage tunnel.
     lowPassage(-110, -270, 30, 78, 29, 0, 1)
@@ -974,10 +1069,11 @@ function createWorld() {
     createNeighborhoods()
     createHills()
     createHillNeighborhoods()
+    createMilitaryArea()
     // Sparse outlying areas: existing city is unchanged.
-    building(runwayX + 145, runwayZ - 200, 100, 35, 75)
-    building(runwayX + 145, runwayZ - 75, 100, 35, 75)
-    building(runwayX + 180, runwayZ + 90, 35, 65, 35)
+    building(runwayX + 960, runwayZ - 200, 100, 35, 75, 2)
+    building(runwayX + 960, runwayZ - 75, 100, 35, 75, 2)
+    building(runwayX + 975, runwayZ + 90, 35, 65, 35)
     for (let i = 0; i < 3; i++) {
         for (let j = 0; j < 3; j++) building(1800 + i * 120, 1300 + j * 115, 60, 40 + (i + j) * 8, 55)
     }
@@ -1129,6 +1225,7 @@ function updateRenderFrustum() {
     frustumNormY = Math.sqrt(1 + frustumY * frustumY)
 }
 function sphereVisible(x: number, y: number, z: number, r: number): boolean {
+    if (planeBombView && (Math.abs(x - bombViewTargetX) > bombViewRadius + r || Math.abs(z - bombViewTargetZ) > bombViewRadius + r)) return false
     let dx = x - cameraX, dy = y - cameraY, dz = z - cameraZ
     let rx = dx * cosYaw - dz * sinYaw
     let rz = dx * sinYaw + dz * cosYaw
@@ -1187,14 +1284,31 @@ function queueFace(face: Face) {
     }
 
     depth /= clipped.length
+    // Reciprocal camera depth is affine across a projected planar face.
+    let rf = new RenderFace(points, face.color, depth)
+    rf.minX = minX; rf.maxX = maxX; rf.minY = minY; rf.maxY = maxY
+    let a = points[0]
+    let ia = 1 / clipped[0].z
+    for (let i = 1; i < points.length - 1; i++) {
+        let b = points[i], c = points[i + 1]
+        let dx = b.x - a.x, dy = b.y - a.y
+        let ex = c.x - a.x, ey = c.y - a.y
+        let det = dx * ey - dy * ex
+        if (Math.abs(det) < 0.00001) continue
+        let ib = 1 / clipped[i].z - ia, ic = 1 / clipped[i + 1].z - ia
+        rf.invA = (ib * ey - ic * dy) / det
+        rf.invB = (dx * ic - ex * ib) / det
+        rf.invC = ia - rf.invA * a.x - rf.invB * a.y
+        rf.depthValid = true
+        break
+    }
     if (minX < 0) points = clipScreenEdge(points, 0)
     if (maxX > 159) points = clipScreenEdge(points, 1)
     if (minY < 0) points = clipScreenEdge(points, 2)
     if (maxY > 119) points = clipScreenEdge(points, 3)
     if (points.length < 3) return
-    renderQueue.push(
-        new RenderFace(points, face.color, depth)
-    )
+    rf.points = points
+    renderQueue.push(rf)
 }
 
 // ---------- POLYGON FILL ----------
@@ -1312,6 +1426,7 @@ function drawGround() {
         canvas.fillRect(0, 0, 160, horizon, 7)
     }
 
+    if (planeBombView) return
     // Draw only local grid lines, even as the world grows.
     let reach = activeRenderDistance + 100
     let loX = Math.max(-mapSize / 2, cameraX - reach)
@@ -1574,7 +1689,7 @@ function canMove(x: number, z: number): boolean {
         if (h < 0 && rampApproachHeight(r, x, z) > 0.05 && rampHeightAt(r, x, z, playerRadius) > playerY + 2) return false
     }
     if (barrelBlocksCharacter(x, playerY, z, playerRadius)) return false
-    if (parkedVehicleAt(x, playerY, z, playerRadius)) return false
+    if (parkedVehicleAt(x, playerY, z, playerRadius, bodyHeight(posture))) return false
     let limit = mapSize / 2 - playerRadius
 
     if (Math.abs(x) > limit ||
@@ -1594,7 +1709,7 @@ function canMove(x: number, z: number): boolean {
             }
         }
     }
-    if (!inCar && vehicleBodyHit(vehicleKind, carX, vehicleAltitude, carZ, carYaw, x, playerY, z, playerRadius, bodyHeight(posture))) return false
+    if (!inCar && vehicleBodyHit(vehicleKind, carX, vehicleAltitude, carZ, carYaw, x, playerY, z, playerRadius, bodyHeight(posture), planeType, planePitch, planeRoll)) return false
     return true
 }
 
@@ -1679,6 +1794,11 @@ function updatePlayer() {
 // ---------- MOUSE CONTROLS ----------
 
 browserEvents.onMouseMove(function (x, y) {
+    if (fullMapOpen) {
+        mapMouseX = Math.max(0, Math.min(159, x))
+        mapMouseY = Math.max(0, Math.min(119, y))
+        return
+    }
     if (firstMouseMove) {
         lastMouseX = x
         lastMouseY = y
@@ -1713,6 +1833,15 @@ browserEvents.onMouseMove(function (x, y) {
 
 browserEvents.onWheel(function (dx, dy, dz) {
     if (dy == 0) return
+    if (fullMapOpen) {
+        let wx = mapCenterX + (mapMouseX - 80) / mapScale()
+        let wz = mapCenterZ - (mapMouseY - 56) / mapScale()
+        mapZoom = Math.max(1, Math.min(64, mapZoom * (dy < 0 ? 1.4 : 1 / 1.4)))
+        mapCenterX = wx - (mapMouseX - 80) / mapScale()
+        mapCenterZ = wz + (mapMouseY - 56) / mapScale()
+        clampMapCenter()
+        return
+    }
     if (scoped) return
     if (inCar && vehicleKind == 3 && heliZoom && !browserEvents.Shift.isPressed()) {
         heliZoomLevel = Math.max(0, Math.min(2, heliZoomLevel + (dy < 0 ? 1 : -1)))
@@ -1844,12 +1973,12 @@ function updateCamera() {
                 cameraZ = carZ + cosYaw * 9
                 cameraY = vehicleAltitude + 26
             } else if (vehicleKind == 5) {
-                let seatY = 25 * Math.cos(planeRoll)
-                let seatX = -25 * Math.sin(planeRoll)
-                let seatZ = 12 * Math.cos(planePitch) - seatY * Math.sin(planePitch)
+                let seatY = 25 * aircraftModelScale * Math.cos(planeRoll)
+                let seatX = -25 * aircraftModelScale * Math.sin(planeRoll)
+                let seatZ = 12 * aircraftModelScale * Math.cos(planePitch) - seatY * Math.sin(planePitch)
                 cameraX = carX + Math.sin(carYaw) * seatZ + Math.cos(carYaw) * seatX
                 cameraZ = carZ + Math.cos(carYaw) * seatZ - Math.sin(carYaw) * seatX
-                cameraY = vehicleAltitude + seatY * Math.cos(planePitch) + 12 * Math.sin(planePitch)
+                cameraY = vehicleAltitude + seatY * Math.cos(planePitch) + 12 * aircraftModelScale * Math.sin(planePitch)
             } else if (vehicleKind == 3) {
                 cameraX = carX + Math.sin(carYaw) * 15
                 cameraZ = carZ + Math.cos(carYaw) * 15
@@ -1974,6 +2103,8 @@ function drawMinimap() {
             if (sx > startX && sx < startX + size - 1 && sy > startY && sy < startY + size - 1) canvas.setPixel(sx, sy, 5)
         }
     }
+    drawMiniResidential(new Vec2(runwayX + 820, militaryBaseZ), new Vec2(militaryBaseX, militaryBaseZ), centerX, centerZ, scale)
+    minimapDot(militaryBaseX, militaryBaseZ, centerX, centerZ, scale, 5)
     for (let h of hills) minimapDot(h.x, h.z, centerX, centerZ, scale, 7)
     for (let road of neighborhoodRoads) for (let i = 0; i < road.length; i++) drawMiniResidential(road[i], road[(i + 1) % road.length], centerX, centerZ, scale)
     for (let link of neighborhoodLinks) drawMiniResidential(link[0], link[1], centerX, centerZ, scale)
@@ -1987,14 +2118,19 @@ function drawMinimap() {
         let bottom = Math.min(startY + size - 2, Math.round(y + obj.d * scale / 2))
         if (right >= left && bottom >= top) canvas.fillRect(left, top, right - left + 1, bottom - top + 1, 11)
     }
+    for (let a of civilianAircraft) minimapDot(a.x, a.z, centerX, centerZ, scale, a.health > 0 ? 9 : 2)
     minimapDot(carX, carZ, centerX, centerZ, scale, 5)
     for (let c of supplyCaches) minimapDot(c.x, c.z, centerX, centerZ, scale, c.kind == 3 ? 9 : 5)
     minimapDot(helipadX, helipadZ, centerX, centerZ, scale, 9)
+    minimapDot(rooftopPadX, rooftopPadZ, centerX, centerZ, scale, 5)
     minimapDot(runwayX, runwayZ, centerX, centerZ, scale, 1)
     for (let v of parkedVehicles) if (v.kind == 5) minimapDot(v.x, v.z, centerX, centerZ, scale, 2)
     let px = startX + size / 2, py = startY + size / 2
     canvas.fillRect(px - 1, py - 1, 3, 3, 2)
     canvas.drawLine(px, py, Math.round(px + Math.sin(cameraYaw) * 5), Math.round(py - Math.cos(cameraYaw) * 5), 1)
+    if (waypointSet) {
+        minimapDot(waypointX, waypointZ, centerX, centerZ, scale, 10)
+    }
     canvas.drawRect(startX, startY, size, size, 1)
 }
 function drawMiniResidential(a: Vec2, b: Vec2, cx: number, cz: number, scale: number) {
@@ -2021,34 +2157,75 @@ function latestAGM(): FlyingExplosive {
 }
 
 // Full-map view: north is positive Z, with live positions. No 3D scene is drawn.
-function fullMapX(x: number): number {
-    return Math.round(56 + Math.max(-53, Math.min(53, x * 106 / mapSize)))
+function mapScale(): number { return 100 * mapZoom / mapSize }
+function clampMapCenter() {
+    let r = mapSize / 2
+    mapCenterX = Math.max(-r, Math.min(r, mapCenterX))
+    mapCenterZ = Math.max(-r, Math.min(r, mapCenterZ))
 }
-function fullMapY(z: number): number {
-    return Math.round(60 - Math.max(-53, Math.min(53, z * 106 / mapSize)))
+function fullMapX(x: number): number { return Math.round(80 + (x - mapCenterX) * mapScale()) }
+function fullMapY(z: number): number { return Math.round(56 - (z - mapCenterZ) * mapScale()) }
+function mapVisible(x: number, y: number): boolean { return x >= 0 && x < 160 && y >= 10 && y < 108 }
+function mapRect(x0: number, y0: number, x1: number, y1: number, color: number) {
+    let l = Math.max(0, x0), r = Math.min(159, x1), t = Math.max(10, y0), b = Math.min(107, y1)
+    if (r >= l && b >= t) canvas.fillRect(l, t, r - l + 1, b - t + 1, color)
 }
 function fullMapLine(x: number, z: number, x2: number, z2: number, color: number) {
-    canvas.drawLine(fullMapX(x), fullMapY(z), fullMapX(x2), fullMapY(z2), color)
+    let a = fullMapX(x), b = fullMapY(z), c = fullMapX(x2), d = fullMapY(z2)
+    if (Math.max(a, c) < 0 || Math.min(a, c) > 159 || Math.max(b, d) < 10 || Math.min(b, d) > 107) return
+    canvas.drawLine(a, b, c, d, color)
 }
 function fullMapVehicle(kind: number, x: number, z: number, hp: number) {
     let px = fullMapX(x), py = fullMapY(z)
+    if (!mapVisible(px, py)) return
     let color = hp <= 0 ? 2 : kind == 3 || kind == 5 ? 9 : 1
-    if (kind == 3 || kind == 5) {
-        canvas.drawLine(px - 2, py, px + 2, py, color)
-        canvas.drawLine(px, py - 2, px, py + 2, color)
-    } else canvas.fillRect(px - 1, py - 1, 3, 3, color)
+    if (kind == 3 || kind == 5) { canvas.drawLine(px - 2, py, px + 2, py, color); canvas.drawLine(px, py - 2, px, py + 2, color) }
+    else canvas.fillRect(px - 1, py - 1, 3, 3, color)
+}
+function updateMapInput() {
+    let left = browserEvents.MouseLeft.isPressed(), right = browserEvents.MouseRight.isPressed()
+    if (left && !mapLeft) { mapDragX = mapMouseX; mapDragY = mapMouseY; mapDragged = false }
+    if (left && mapLeft) {
+        let dx = mapMouseX - mapDragX, dy = mapMouseY - mapDragY
+        if (mapDragged || Math.abs(dx) + Math.abs(dy) > 2) {
+            mapDragged = true
+            mapCenterX -= dx / mapScale(); mapCenterZ += dy / mapScale()
+            mapDragX = mapMouseX; mapDragY = mapMouseY; clampMapCenter()
+        }
+    }
+    if (!left && mapLeft && !mapDragged && mapVisible(mapMouseX, mapMouseY)) {
+        let x = mapCenterX + (mapMouseX - 80) / mapScale(), z = mapCenterZ - (mapMouseY - 56) / mapScale()
+        if (Math.abs(x) <= mapSize / 2 && Math.abs(z) <= mapSize / 2) { waypointX = x; waypointZ = z; waypointSet = true }
+    }
+    if (right && !mapRight) waypointSet = false
+    mapLeft = left; mapRight = right
+}
+function drawWaypointDiamond(x: number, y: number) {
+    canvas.drawLine(x, y - 4, x + 4, y, 10); canvas.drawLine(x + 4, y, x, y + 4, 10)
+    canvas.drawLine(x, y + 4, x - 4, y, 10); canvas.drawLine(x - 4, y, x, y - 4, 10)
+    canvas.setPixel(x, y, 1)
+}
+function drawWorldWaypoint() {
+    if (!waypointSet) return
+    let p = cameraSpace(vertex(waypointX, Math.max(0, hillSurface(waypointX, waypointZ)), waypointZ))
+    let x = p.x * focalLength / Math.max(nearPlane, Math.abs(p.z)), y = -p.y * focalLength / Math.max(nearPlane, Math.abs(p.z))
+    if (p.z <= nearPlane && Math.abs(x) + Math.abs(y) < 1) y = 1
+    let k = Math.max(1, Math.max(Math.abs(x) / 69, Math.abs(y) / 39))
+    let sx = Math.round(80 + x / k), sy = Math.round(60 + y / k)
+    drawWaypointDiamond(sx, sy)
+    if (p.z <= nearPlane) canvas.print("WP BACK", Math.min(105, Math.max(1, sx - 20)), sy + 5, 10)
+    else canvas.print("WP", Math.min(145, sx + 5), sy - 3, 10)
 }
 function drawFullMap() {
     canvas.fill(15)
-    canvas.fillRect(2, 6, 109, 109, 6)
+    canvas.fillRect(0, 0, 160, 120, 6)
     for (let i = -mapSize / 2; i <= mapSize / 2; i += mapSize / 10) {
         fullMapLine(i, -mapSize / 2, i, mapSize / 2, 7)
         fullMapLine(-mapSize / 2, i, mapSize / 2, i, 7)
     }
     for (let h of hills) {
-        let size = Math.max(2, Math.round(h.radius * 106 / mapSize))
-        canvas.fillCircle(fullMapX(h.x), fullMapY(h.z), size, 7)
-        canvas.drawCircle(fullMapX(h.x), fullMapY(h.z), size, 11)
+        let size = Math.max(2, Math.round(h.radius * mapScale()))
+        mapRect(fullMapX(h.x) - size, fullMapY(h.z) - size, fullMapX(h.x) + size, fullMapY(h.z) + size, 7)
     }
     fullMapLine(0, -mapSize / 2, 0, mapSize / 2, 13)
     fullMapLine(-mapSize / 2, 0, mapSize / 2, 0, 13)
@@ -2063,13 +2240,21 @@ function drawFullMap() {
     for (let o of buildingSolids) {
         let left = fullMapX(o.x - o.w / 2), right = fullMapX(o.x + o.w / 2)
         let top = fullMapY(o.z + o.d / 2), bottom = fullMapY(o.z - o.d / 2)
-        canvas.fillRect(left, top, Math.max(1, right - left + 1), Math.max(1, bottom - top + 1), 12)
+        mapRect(left, top, right, bottom, 12)
     }
     let rx = fullMapX(runwayX), rz = fullMapY(runwayZ)
-    canvas.fillRect(rx - 1, fullMapY(runwayZ + runwayLength / 2), 3, Math.max(3, Math.round(runwayLength * 106 / mapSize)), 15)
+    let apronLeft = fullMapX(runwayX + apronInnerX), apronRight = fullMapX(runwayX + apronOuterX)
+    let apronTop = fullMapY(runwayZ + apronNorthZ), apronBottom = fullMapY(runwayZ + apronSouthZ)
+    mapRect(apronLeft, apronTop, apronRight, apronBottom, 12)
+    let runwayLeft = fullMapX(runwayX - runwayWidth / 2), runwayRight = fullMapX(runwayX + runwayWidth / 2)
+    mapRect(runwayLeft, fullMapY(runwayZ + runwayLength / 2), runwayRight, fullMapY(runwayZ - runwayLength / 2), 15)
+    fullMapLine(runwayX + 820, militaryBaseZ, militaryBaseX, militaryBaseZ, 13)
+    canvas.print("B", fullMapX(militaryBaseX), fullMapY(militaryBaseZ), 5)
     canvas.print("A", rx + 3, rz - 3, 1)
     canvas.print("H", fullMapX(helipadX) + 3, fullMapY(helipadZ) - 3, 9)
-    for (let t of trafficCars) canvas.setPixel(fullMapX(t.x), fullMapY(t.z), 11)
+    canvas.print("H", fullMapX(rooftopPadX) + 3, fullMapY(rooftopPadZ) - 3, 5)
+    for (let t of trafficCars) if (mapVisible(fullMapX(t.x), fullMapY(t.z))) canvas.setPixel(fullMapX(t.x), fullMapY(t.z), 11)
+    for (let a of civilianAircraft) fullMapVehicle(a.kind, a.x, a.z, a.health)
     for (let v of parkedVehicles) fullMapVehicle(v.kind, v.x, v.z, v.health)
     if (!inCar) fullMapVehicle(vehicleKind, carX, carZ, carHealth)
     let px = fullMapX(inCar ? carX : playerX), py = fullMapY(inCar ? carZ : playerZ)
@@ -2078,27 +2263,26 @@ function drawFullMap() {
     let ax = Math.round(px + dx * 5), ay = Math.round(py + dy * 5)
     let bx = Math.round(px - dx * 4 - dy * 3), by = Math.round(py - dy * 4 + dx * 3)
     let cx = Math.round(px - dx * 4 + dy * 3), cy = Math.round(py - dy * 4 - dx * 3)
-    // Filled yellow delta marker, with a dark outline.
-    for (let i = 0; i <= 8; i++) {
-        let t = i / 8
-        canvas.drawLine(ax, ay, Math.round(bx + (cx - bx) * t), Math.round(by + (cy - by) * t), 5)
+    if (mapVisible(px, py)) {
+        // Filled yellow delta marker, with a dark outline.
+        for (let i = 0; i <= 8; i++) {
+            let t = i / 8
+            canvas.drawLine(ax, ay, Math.round(bx + (cx - bx) * t), Math.round(by + (cy - by) * t), 5)
+        }
+        canvas.drawLine(ax, ay, bx, by, 15); canvas.drawLine(ax, ay, cx, cy, 15); canvas.drawLine(bx, by, cx, cy, 15)
     }
-    canvas.drawLine(ax, ay, bx, by, 15); canvas.drawLine(ax, ay, cx, cy, 15); canvas.drawLine(bx, by, cx, cy, 15)
-    canvas.drawRect(2, 6, 109, 109, 1)
-    canvas.print("N", 53, 0, 1)
-    canvas.print("MAP", 116, 4, 1)
-    canvas.print("M:BACK", 114, 15, 1)
-    canvas.print("YOU", 121, 30, 5)
-    canvas.print("CAR", 121, 41, 1)
-    canvas.print("AIR", 121, 52, 9)
-    canvas.print("WRECK", 116, 63, 2)
-    canvas.print("A:STRIP", 113, 74, 1)
-    canvas.print("H:PAD", 116, 85, 9)
-    canvas.print("NPC CAR", 113, 96, 11)
-    canvas.print("LIVE", 120, 108, 7)
+    if (waypointSet && mapVisible(fullMapX(waypointX), fullMapY(waypointZ))) drawWaypointDiamond(fullMapX(waypointX), fullMapY(waypointZ))
+    canvas.fillRect(0, 0, 160, 10, 15)
+    canvas.print("MAP " + Math.round(mapZoom * 10) / 10 + "x  M:BACK", 2, 1, 1)
+    canvas.fillRect(0, 108, 160, 12, 15)
+    canvas.print(waypointSet ? "RMB:CLEAR  X:" + Math.round(waypointX) + " Z:" + Math.round(waypointZ) : "CLICK:MARK DRAG:MOVE", 1, 110, 1)
+    if (mapVisible(mapMouseX, mapMouseY)) {
+        canvas.drawLine(mapMouseX - 3, mapMouseY, mapMouseX + 3, mapMouseY, 1)
+        canvas.drawLine(mapMouseX, mapMouseY - 3, mapMouseX, mapMouseY + 3, 1)
+    }
 }
 function renderActiveView() {
-    if (!inCar || vehicleKind != 5 || carHealth <= 0 || vehicleGrounded || planeBombAmmo <= 0) planeBombView = false
+    if (!inCar || vehicleKind != 5 || carHealth <= 0 || vehicleGrounded || planeBombAmmo <= 0 || planeType == 1) planeBombView = false
     if (planeBombView) {
         let point = planeBombDisplayPoint()
         if (point) {
@@ -2113,6 +2297,10 @@ function renderActiveView() {
             sinYaw = Math.sin(cameraYaw); cosYaw = Math.cos(cameraYaw)
             sinPitch = Math.sin(cameraPitch); cosPitch = Math.cos(cameraPitch)
             focalLength = 100 * planeBombViewZoom
+            bombViewTargetX = point.x
+            bombViewTargetZ = point.z
+            bombViewTargetDepth = Math.sqrt(dx * dx + dz * dz + (cameraY - point.y) * (cameraY - point.y))
+            bombViewRadius = Math.max(bombViewMinRadius, Math.min(bombViewMaxRadius, bombViewTargetDepth * 0.65 + 100))
             renderWorld()
             cameraYaw = oldYaw; cameraPitch = oldPitch
             sinYaw = oldSinYaw; cosYaw = oldCosYaw
@@ -2122,7 +2310,7 @@ function renderActiveView() {
             updateRenderFrustum()
             return
         }
-        planeBombView = false
+        // Keep the selected view active during temporary display failures.
     }
     if (!inCar || vehicleKind != 3 || carHealth <= 0 || heliWeaponMode != 1 || !agmCameraTarget || explosives.indexOf(agmCameraTarget) < 0) {
         agmCameraActive = false
@@ -2151,6 +2339,14 @@ function renderActiveView() {
     updateRenderFrustum()
 }
 
+// Screen-space dashboards only represent the forward-facing interior.
+let cockpitViewAngle = 0.50
+function cockpitFacingForward(): boolean {
+    let forwardPitch = vehicleKind == 5 ? -planePitch : vehicleKind == 3 ? -heliPitch : -groundVehiclePitch
+    let alignment = Math.cos(cameraPitch) * Math.cos(forwardPitch) * Math.cos(cameraYaw - carYaw) + Math.sin(cameraPitch) * Math.sin(forwardPitch)
+    return alignment >= Math.cos(cockpitViewAngle)
+}
+
 function renderWorld() {
     activeRenderDistance = planeBombView && inCar && vehicleKind == 5 ? planeBombViewRenderDistance : renderDistance
     updateRenderFrustum()
@@ -2164,13 +2360,28 @@ function renderWorld() {
     }
     renderQueue = []
 
+    // Terrain first, then roads, then solid objects. Road decals must not
+    // compete with terrain triangles in the painter's depth sort.
     for (let chunk of worldChunks) {
         if (!sphereVisible(chunk.x, chunk.y, chunk.z, chunk.radius)) continue
-        for (let face of chunk.faces) queueFace(face)
+        for (let face of chunk.faces) if (face.hillTerrain) queueFace(face)
     }
-
+    renderQueue.sort(function (a, b) { return b.depth - a.depth })
+    for (let face of renderQueue) fillPolygon(face.points, face.color)
+    drawHillGridLines()
+    renderQueue = []
+    drawHillRoads(false)
+    for (let face of renderQueue) fillPolygon(face.points, face.color)
+    renderQueue = []
+    if (!bombViewFarDetail()) drawHillRoads(true)
+    for (let face of renderQueue) fillPolygon(face.points, face.color)
+    renderQueue = []
+    for (let chunk of worldChunks) {
+        if (!sphereVisible(chunk.x, chunk.y, chunk.z, chunk.radius)) continue
+        for (let face of chunk.faces) if (!face.hillTerrain) queueFace(face)
+    }
     drawSceneryLOD()
-    drawHillRoads()
+    drawCivilianAircraft()
     for (let t of trafficCars) drawVehicleKind(0, t.x, Math.max(0, rampSurface(t.x, t.z)), t.z, t.yaw, t.health)
     for (let b of breakableWalls) {
         if (b.health <= 0) continue
@@ -2178,7 +2389,7 @@ function renderWorld() {
         if (!sphereVisible(o.x, o.h / 2, o.z, 24)) continue
         for (let face of b.faces) queueFace(face)
     }
-    for (let v of parkedVehicles) drawVehicleKind(v.kind, v.x, v.altitude, v.z, v.yaw, v.health)
+    for (let v of parkedVehicles) drawVehicleKind(v.kind, v.x, v.altitude, v.z, v.yaw, v.health, v.pitch, v.roll, v.airType, v.groundType)
     drawNPCs()
     drawExplosiveModels()
     drawLootAndBodies()
@@ -2209,8 +2420,9 @@ function renderWorld() {
     drawBullets()
     drawExplosionEffects()
     drawAGMVisuals()
-    drawNPCHealth()
+    if (!planeBombView) drawNPCHealth()
     drawDriftSmoke()
+    drawWorldWaypoint()
     if (agmCameraActive) {
         drawHeliRocketSight()
         canvas.fillRect(0, 109, 160, 11, 15)
@@ -2222,12 +2434,16 @@ function renderWorld() {
         return
     }
     if (inCar && firstPerson && vehicleKind == 3) {
-        if (!heliZoom) drawHeliCockpit()
-        drawHeliRocketSight()
+        if (heliZoom) drawHeliRocketSight()
+        else if (cockpitFacingForward()) {
+            drawHeliCockpit()
+            if (!browserEvents.Alt.isPressed()) drawHeliRocketSight()
+        }
         return
     }
     if (inCar && vehicleKind == 5 && planeBombView) {
         drawPlaneBombMarker()
+        if (planeType == 2) drawHeavyBombSight()
         canvas.fillRect(0, 0, 160, 10, 15)
         canvas.print("BOMB VIEW " + planeBombViewZoom + "x", 3, 1, 1)
         canvas.fillRect(0, 109, 160, 11, 15)
@@ -2235,7 +2451,7 @@ function renderWorld() {
         return
     }
     if (inCar && firstPerson && vehicleKind == 5) {
-        drawPlaneCockpit()
+        if (cockpitFacingForward()) drawPlaneCockpit()
         drawDamageIndicator()
         return
     }
@@ -2252,15 +2468,15 @@ function renderWorld() {
     if (inCar) {
         canvas.print(
             "SPEED: " +
-            Math.round(Math.abs(carSpeed) * 10),
+            Math.round(measuredVehicleSpeed * 10),
             3, 100, 1
         )
 
         canvas.print((vehicleKind == 3 || vehicleKind == 5) && vehicleAltitude > 1 ? "F: BAIL OUT" : "F: EXIT " + vehicleNames[vehicleKind], 3, 111, 1)
 
-        if (firstPerson && vehicleKind == 1) {
+        if (firstPerson && vehicleKind == 1 && cockpitFacingForward()) {
             drawBikeCockpit()
-        } else if (firstPerson) {
+        } else if (firstPerson && vehicleKind != 1 && cockpitFacingForward()) {
             // Simple dashboard
             canvas.fillRect(0, 108, 160, 12, 15)
             canvas.drawCircle(80, 119, 15, 11)
@@ -2308,96 +2524,7 @@ function carPart(
 }
 
 function drawCar() {
-    if (vehicleKind != 0) { drawVehicleKind(vehicleKind, carX, vehicleAltitude, carZ, carYaw, carHealth); return }
-    let model: Face[] = []
-    if (carHealth <= 0) {
-        drawVehicleKind(0, carX, vehicleAltitude, carZ, carYaw, carHealth)
-        return
-    }
-
-    // Main body
-    carPart(model,
-        0, 5, 0,
-        22, 8, 38,
-        2, 2, 2)
-
-    // Hood
-    carPart(model,
-        0, 13, 12,
-        22, 3, 14,
-        2, 2, 2)
-
-    // Passenger cabin / windows
-    carPart(model,
-        0, 13, -3,
-        18, 10, 18,
-        9, 8, 9)
-
-    // Roof
-    carPart(model,
-        0, 23, -3,
-        20, 2, 19,
-        2, 2, 2)
-
-    // Front wheels
-    carPart(model,
-        -11, 0, 12,
-        6, 10, 10,
-        15, 15, 15)
-
-    carPart(model,
-        11, 0, 12,
-        6, 10, 10,
-        15, 15, 15)
-
-    // Rear wheels
-    carPart(model,
-        -11, 0, -12,
-        6, 10, 10,
-        15, 15, 15)
-
-    carPart(model,
-        11, 0, -12,
-        6, 10, 10,
-        15, 15, 15)
-
-    // Headlights
-    carPart(model,
-        -7, 9, 19,
-        5, 3, 1,
-        5, 5, 5)
-
-    carPart(model,
-        7, 9, 19,
-        5, 3, 1,
-        5, 5, 5)
-
-    // Rear lights
-    carPart(model,
-        -7, 9, -19,
-        5, 3, 1,
-        3, 3, 3)
-
-    carPart(model,
-        7, 9, -19,
-        5, 3, 1,
-        3, 3, 3)
-
-    // Bumpers
-    carPart(model,
-        0, 4, 19,
-        24, 3, 3,
-        11, 11, 13)
-
-    carPart(model,
-        0, 4, -19,
-        24, 3, 3,
-        11, 11, 13)
-
-    tiltCurrentGroundModel(model)
-    for (let face of model) {
-        queueFace(face)
-    }
+    drawVehicleKind(vehicleKind, carX, vehicleAltitude, carZ, carYaw, carHealth, planePitch, planeRoll, planeType, tankType)
 }
 function distanceToCar(): number {
     let dx = playerX - carX
@@ -2461,7 +2588,7 @@ function enterCar() {
 
     if (vehicleKind == 5) {
         planeThrottle = 0
-        planePitch = 0; planePitchVelocity = 0; planeRoll = 0; planeAimPitch = 0; planeAimYaw = carYaw; planePropAngle = 0
+        planePitchVelocity = 0; planeAimPitch = planePitch; planeAimYaw = carYaw; planePropAngle = 0
         planeCursorX = 80; planeCursorY = 60
         planeGear = true; planeFlaps = false
         planeGearTravel = 1; planeFlapTravel = 0; planeBombLast = browserEvents.Space.isPressed()
@@ -2469,7 +2596,7 @@ function enterCar() {
         targetPitch = 0.15
     }
     if (!firstPerson) {
-        targetCameraDistance = vehicleKind == 3 || vehicleKind == 5 ? 145 : 100
+        targetCameraDistance = vehicleKind == 5 ? 145 * aircraftModelScale : vehicleKind == 3 ? 145 : 100
     }
 }
 
@@ -2509,8 +2636,8 @@ function exitCar() {
 }
 // Same separating-axis test used by the regular vehicle collision.
 function vehicleFootprintOverlapsSolid(o: Solid, x: number, z: number): boolean {
-    if ((vehicleKind == 3 && heliDetailed(x, z)) || (vehicleKind == 5 && planeDetailed(x, z))) {
-        let c = Math.cos(carYaw), sn = Math.sin(carYaw), k = vehicleKind == 3 ? heliModelScale : 1
+    if ((vehicleKind == 3 && heliDetailed(x, z)) || (vehicleKind == 5 && planeType == 0 && planeDetailed(x, z))) {
+        let c = Math.cos(carYaw), sn = Math.sin(carYaw), k = vehicleKind == 3 ? heliModelScale : aircraftModelScale
         let parts = vehicleKind == 3 ? heliBodyParts : planeBodyParts
         for (let p of parts) {
             let dx = o.x - x - (p[0] * c + p[2] * sn) * k
@@ -2654,7 +2781,7 @@ function canCarMove(x: number, z: number): boolean {
     let ex = carHalfWidth * Math.abs(Math.cos(carYaw)) + carHalfLength * Math.abs(Math.sin(carYaw))
     let ez = carHalfWidth * Math.abs(Math.sin(carYaw)) + carHalfLength * Math.abs(Math.cos(carYaw))
     for (let b of raisedSolids) {
-        if (Math.abs(x - b.x) < b.w / 2 + ex && Math.abs(z - b.z) < b.d / 2 + ez && vehicleAltitude < b.top - 0.01 && vehicleAltitude + vehicleHeights[vehicleKind] > b.bottom) return false
+        if (Math.abs(x - b.x) < b.w / 2 + ex && Math.abs(z - b.z) < b.d / 2 + ez && vehicleAltitude < b.top - 0.01 && vehicleAltitude + airHeight(vehicleKind, planeType) > b.bottom) return false
     }
     if (!vehicleRampClear(carX, carZ, x, z, vehicleAltitude, carYaw, carHalfWidth, carHalfLength, vehicleGrounded)) return false
     // Continuous hills are resolved as vertical terrain contact, not walls.
@@ -2666,8 +2793,8 @@ function canCarMove(x: number, z: number): boolean {
     }
     for (let t of trafficCars) {
         let ty = Math.max(0, hillSurface(t.x, t.z))
-        if (vehicleAltitude >= ty + 25 || vehicleAltitude + vehicleHeights[vehicleKind] <= ty) continue
-        if (!vehiclePointOverlap(vehicleKind, x, z, carYaw, t.x, t.z, 18)) continue
+        if (vehicleAltitude >= ty + 25 || vehicleAltitude + airHeight(vehicleKind, planeType) <= ty) continue
+        if (!vehiclePointOverlap(vehicleKind, x, z, carYaw, t.x, t.z, 18, planeType)) continue
         if (inCar && carHealth > 0 && t.health > 0 && game.runtime() - lastVehicleImpact >= vehicleImpactCooldown && Math.abs(x - carX) + Math.abs(z - carZ) > 0.001) {
             let speed = impactPower(carVX, carVZ, Math.sin(t.yaw) * t.speed, Math.cos(t.yaw) * t.speed, t.x - carX, t.z - carZ)
             if (speed > 2) {
@@ -2680,13 +2807,13 @@ function canCarMove(x: number, z: number): boolean {
         return false
     }
     for (let v of parkedVehicles) {
-        if (vehicleAltitude >= v.altitude + vehicleHeights[v.kind] ||
-            vehicleAltitude + vehicleHeights[vehicleKind] <= v.altitude) continue
+        if (vehicleAltitude >= v.altitude + airHeight(v.kind, v.airType) ||
+            vehicleAltitude + airHeight(vehicleKind, planeType) <= v.altitude) continue
         let dx = v.x - x, dz = v.z - z
         let c1 = Math.cos(carYaw), s1 = Math.sin(carYaw)
         let c2 = Math.cos(v.yaw), s2 = Math.sin(v.yaw)
         let ac = Math.abs(c1 * c2 + s1 * s2), as = Math.abs(s1 * c2 - c1 * s2)
-        let w = vehicleHalfWidths[v.kind], l = vehicleHalfLengths[v.kind]
+        let w = airHalfWidth(v.kind, v.airType), l = airHalfLength(v.kind, v.airType)
         if (Math.abs(dx * c1 - dz * s1) >= carHalfWidth + w * ac + l * as) continue
         if (Math.abs(dx * s1 + dz * c1) >= carHalfLength + w * as + l * ac) continue
         if (Math.abs(dx * c2 - dz * s2) >= w + carHalfWidth * ac + carHalfLength * as) continue
@@ -2707,7 +2834,7 @@ function canCarMove(x: number, z: number): boolean {
     let extentZ = hw * as + hl * ac
 
     for (let b of explosiveBarrels) {
-        if (b.alive && vehicleAltitude < b.y + barrelHeight(b) && vehicleAltitude + vehicleHeights[vehicleKind] > b.y && barrelOverlapsVehicle(b, x, z, carYaw, hw, hl)) return false
+        if (b.alive && vehicleAltitude < b.y + barrelHeight(b) && vehicleAltitude + airHeight(vehicleKind, planeType) > b.y && barrelOverlapsVehicle(b, x, z, carYaw, hw, hl)) return false
     }
 
     // Map boundaries
@@ -2825,8 +2952,8 @@ function updateHeliFlight() {
         if (b.alive && vehicleAltitude >= b.y + barrelHeight(b) && barrelOverlapsVehicle(b, carX, carZ, carYaw, carHalfWidth, carHalfLength)) floor = Math.max(floor, b.y + barrelHeight(b))
     }
     for (let v of parkedVehicles) {
-        let top = v.altitude + vehicleHeights[v.kind]
-        if (vehicleAltitude >= top && vehiclePointOverlap(v.kind, v.x, v.z, v.yaw, carX, carZ, carHalfLength)) floor = Math.max(floor, top)
+        let top = v.altitude + airHeight(v.kind, v.airType)
+        if (vehicleAltitude >= top && vehiclePointOverlap(v.kind, v.x, v.z, v.yaw, carX, carZ, carHalfLength, v.airType)) floor = Math.max(floor, top)
     }
     if (heliHoverEnabled) heliHoverAltitude = Math.max(floor, heliHoverAltitude)
     let nextAltitude = Math.max(floor, Math.min(500, vehicleAltitude + heliVerticalVelocity))
@@ -2930,6 +3057,15 @@ function tiltCurrentGroundModel(model: Face[]) {
 }
 // Simplified fixed-wing arcade flight; all speeds are game units per update.
 let planeThrottle = 0
+// Hold Shift or X for extra thrust on the attack jet and fighter.
+let afterburnerThrustMultiplier = 1.65
+let afterburnerMinThrottle = 0.0
+// Original flap aerodynamics; visual movement is independent.
+let flapVisualDrop = 0.6
+let flapVisualSlide = 0.25
+function afterburnerActive(): boolean {
+    return inCar && vehicleKind == 5 && planeType != 2 && carHealth > 0 && !fullMapOpen && planeThrottle >= afterburnerMinThrottle && (browserEvents.Shift.isPressed() || browserEvents.X.isPressed()) && !(vehicleGrounded && browserEvents.B.isPressed())
+}
 let planePitch = 0
 let planeRoll = 0
 let planeAimPitch = 0
@@ -2956,11 +3092,77 @@ let planePitchVelocity = 0
 let planePropAngle = 0
 let planeGearTravel = 1
 let planeFlapTravel = 0
+// 0 attack jet, 1 fighter, 2 heavy bomber. Same vehicle family for flight and collision.
+let planeType = 0
+let fighterLock: CivilianAircraft = null
+let fighterLockSince = 0
+let fighterPulseTarget: CivilianAircraft = null
+let fighterPulseAt = 0
 let planeBombAmmo = 2
+function planePayloadCapacity(): number { return planeType == 1 ? 4 : planeType == 2 ? 12 : 2 }
+let bomberMaxSpeed = 30
+let bomberStallSpeed = 9
+let bomberEngineThrust = 0.24
+function configurePlane() {
+    planeMaxSpeed = planeType == 1 ? 43 : planeType == 2 ? bomberMaxSpeed : 32
+    planeStallSpeed = planeType == 2 ? bomberStallSpeed : 11
+    planeTurnRate = planeType == 1 ? 0.033 : planeType == 2 ? 0.010 : 0.025
+    planePitchRate = planeType == 1 ? 0.048 : planeType == 2 ? 0.014 : 0.04
+    planeManualRollRate = planeType == 1 ? 0.065 : planeType == 2 ? 0.015 : 0.05
+    planeVelocityResponse = planeType == 2 ? 0.08 : 0.20
+    planeEngineThrust = planeType == 1 ? 0.31 : planeType == 2 ? bomberEngineThrust : 0.24
+    planeBombViewZoom = planeType == 2 ? 3.5 : 2.5
+    fighterLock = null
+}
+function planePayloadLabel(): string { return (planeType == 1 ? "AA:" : "B:") + planeBombAmmo }
+// Fictional arcade lock-on: a timed game effect against a selected on-screen NPC.
+function updateFighterLock(now: number) {
+    let candidate: CivilianAircraft = null
+    let best = 24
+    for (let a of civilianAircraft) {
+        if (a.health <= 0 || a.crashed) continue
+        let q = cameraSpace(vertex(a.x, a.y + 10, a.z))
+        if (q.z < nearPlane || q.z > 1400) continue
+        let v = project(q)
+        let d = Math.sqrt((v.x - 80) * (v.x - 80) + (v.y - 60) * (v.y - 60))
+        if (d < best) { best = d; candidate = a }
+    }
+    if (candidate != fighterLock) { fighterLock = candidate; fighterLockSince = now }
+}
+function drawFighterLock() {
+    if (!fighterLock || fighterLock.health <= 0) { canvas.print("SEARCH", 60, 32, 1); return }
+    let q = cameraSpace(vertex(fighterLock.x, fighterLock.y + 10, fighterLock.z))
+    if (q.z < nearPlane) return
+    let v = project(q)
+    let x = Math.round(v.x), y = Math.round(v.y)
+    let ready = game.runtime() - fighterLockSince >= 750
+    canvas.drawRect(x - 7, y - 7, 15, 15, ready ? 7 : 5)
+    canvas.print(ready ? "LOCK" : "ACQ", 65, 32, ready ? 7 : 5)
+}
+function drawHeavyBombSight() {
+    canvas.drawCircle(80, 60, 19, 1)
+    canvas.drawCircle(80, 60, 10, 5)
+    canvas.drawLine(52, 60, 70, 60, 1); canvas.drawLine(90, 60, 108, 60, 1)
+    canvas.drawLine(80, 32, 80, 50, 1); canvas.drawLine(80, 70, 80, 88, 1)
+    canvas.print("HEAVY BOMBER", 40, 14, 1)
+}
+
+let bombViewLastPoint: Vec3 = null
 let planeBombView = false
 let planeBombViewZoom = 2.5
 // Far beyond the entire 10,000-unit world; effectively unlimited.
+// Bomb view: keep the target visible at altitude without rendering the whole map.
 let planeBombViewRenderDistance = 1000000
+let bombViewTargetX = 0
+let bombViewTargetZ = 0
+let bombViewRadius = 500
+let bombViewTargetDepth = 0
+let bombViewMinRadius = 350
+let bombViewMaxRadius = 1800
+let bombViewDetailDepth = 350
+function bombViewFarDetail(): boolean {
+    return planeBombView && bombViewTargetDepth > bombViewDetailDepth
+}
 let planeBombLast = false
 let planeDetailDistance = 180
 let planeGear = true
@@ -2997,13 +3199,17 @@ function updatePlaneFlight() {
     planeThrottle = Math.max(0, Math.min(1, planeThrottle + throttleInput * 0.012))
     let rudder = (controller.right.isPressed() ? 1 : 0) - (controller.left.isPressed() ? 1 : 0)
     let stall = planeEffectiveStallSpeed()
-    let speedTarget = planeThrottle * planeMaxSpeed * (planeFlaps ? 0.82 : 1)
+    let boost = afterburnerActive()
+    if (boost) planeThrottle = 1
+    let thrust = planeEngineThrust * (boost ? afterburnerThrustMultiplier : 1)
+    let boostedMax = planeMaxSpeed * (boost ? Math.sqrt(afterburnerThrustMultiplier) : 1)
+    let speedTarget = planeThrottle * boostedMax * (planeFlaps ? 0.82 : 1)
     // Hold S at zero throttle to push back on the ground only.
     if (vehicleGrounded && planeThrottle == 0 && throttleInput < 0) speedTarget = -planeReverseSpeed
     if (browserEvents.B.isPressed() && vehicleGrounded) speedTarget = 0
     let minSpeed = vehicleGrounded ? -planeReverseSpeed : 0
     if (vehicleGrounded) {
-        carSpeed = Math.max(minSpeed, Math.min(planeMaxSpeed, carSpeed + Math.max(-0.35, Math.min(0.18, (speedTarget - carSpeed) * 0.025))))
+        carSpeed = Math.max(minSpeed, Math.min(Math.max(boostedMax, carSpeed), carSpeed + Math.max(-0.35, Math.min(boost ? 0.30 : 0.18, (speedTarget - carSpeed) * 0.025))))
         if (Math.abs(carSpeed) < 0.03 && speedTarget == 0) carSpeed = 0
     }
     let oldYaw = carYaw
@@ -3043,7 +3249,7 @@ function updatePlaneFlight() {
         let maneuverDrag = (planeTurnDrag * Math.abs(headingError) + planePitchDrag * Math.abs(pitchInput) + planeRollDrag * Math.abs(rudder)) * speedRatio
         // Gravity exchanges altitude for airspeed in dives and vice versa in climbs.
         let gravityAlongPath = -planeGravityAcceleration * Math.sin(planePitch)
-        carSpeed = Math.max(0, Math.min(planeMaxSpeed * planeDiveSpeedFactor, carSpeed + planeThrottle * planeEngineThrust + gravityAlongPath - airDrag - configDrag - maneuverDrag))
+        carSpeed = Math.max(0, Math.min(Math.max(boostedMax * planeDiveSpeedFactor, carSpeed), carSpeed + planeThrottle * thrust + gravityAlongPath - airDrag - configDrag - maneuverDrag))
         stall = planeEffectiveStallSpeed()
         if (carSpeed < stall && pitchInput >= 0) {
             let deficit = 1 - carSpeed / stall
@@ -3095,12 +3301,17 @@ function updatePlaneFlight() {
 function planeBombDisplayPoint(): Vec3 {
     // Reuse the existing arcade HUD point without changing projectile behavior.
     let x = carX, y = vehicleAltitude + 3, z = carZ, vy = vehicleVerticalVelocity
-    for (let i = 0; i < 120; i++) {
+    // Extend the existing virtual-game HUD search, without changing projectile physics.
+    for (let i = 0; i < 512; i++) {
         vy -= 0.25
         x += carVX; y += vy; z += carVZ
-        if (y <= 1) return vertex(x, 1, z)
+        if (y <= 1) {
+            bombViewLastPoint = vertex(x, 1, z)
+            return bombViewLastPoint
+        }
     }
-    return null
+    if (planeBombView && bombViewLastPoint) return bombViewLastPoint
+    return vertex(carX, 1, carZ)
 }
 function drawPlaneBombMarker() {
     let point = planeBombDisplayPoint()
@@ -3144,31 +3355,38 @@ function drawPlaneBombMarker() {
 function updatePlaneGun() {
     if (!inCar || vehicleKind != 5 || carHealth <= 0) return
     let now = game.runtime()
+    if (planeType == 1 && !vehicleGrounded) updateFighterLock(now)
     if (vehicleGrounded && Math.abs(carSpeed) < 0.5 && Math.abs(carX - runwayX) < runwayWidth / 2 && Math.abs(carZ - runwayZ) < runwayLength / 2) {
         if (now >= planeGunRearmNext) {
-            planeGunAmmo = Math.min(planeGunCapacity, planeGunAmmo + 12)
-            planeBombAmmo = Math.min(2, planeBombAmmo + 1)
+            planeGunAmmo = planeType == 2 ? 0 : Math.min(planeGunCapacity, planeGunAmmo + 12)
+            planeBombAmmo = Math.min(planePayloadCapacity(), planeBombAmmo + 1)
             planeGunRearmNext = now + 500
         }
     }
     let bombKey = browserEvents.Space.isPressed()
     if (bombKey && !planeBombLast && !vehicleGrounded && planeBombAmmo > 0) {
-        planeBombAmmo -= 1
-        let e = new FlyingExplosive(carX, vehicleAltitude + 3, carZ, carVX, vehicleVerticalVelocity, carVZ, 200, false, false)
-        e.planeBomb = true
-        explosives.push(e)
+        if (planeType == 1) {
+            if (fighterLock && fighterLock.health > 0 && now - fighterLockSince >= 750 && !fighterPulseTarget) {
+                planeBombAmmo -= 1; fighterPulseTarget = fighterLock; fighterPulseAt = now + 650
+            }
+        } else {
+            planeBombAmmo -= 1
+            let e = new FlyingExplosive(carX, vehicleAltitude + 3, carZ, carVX, vehicleVerticalVelocity, carVZ, 200, false, false)
+            e.planeBomb = true
+            explosives.push(e)
+        }
     }
     planeBombLast = bombKey
-    if (!browserEvents.MouseLeft.isPressed() || planeGunAmmo <= 0 || now < planeGunNext) return
+    if (!(!fullMapOpen && !mapMouseBlocked && browserEvents.MouseLeft.isPressed()) || planeGunAmmo <= 0 || now < planeGunNext) return
     planeGunNext = now + planeGunDelay
     planeGunAmmo -= 1
     planeGunSide = -planeGunSide
     let sy = Math.sin(carYaw), cy = Math.cos(carYaw)
     let cp = Math.cos(planePitch), sp = Math.sin(planePitch)
-    let forward = 44
-    let side = planeGunSide * 16
+    let forward = 44 * aircraftModelScale
+    let side = planeGunSide * 16 * aircraftModelScale
     let x = carX + sy * forward + cy * side
-    let y = vehicleAltitude + 12 + forward * sp
+    let y = vehicleAltitude + 12 * aircraftModelScale + forward * sp
     let z = carZ + cy * forward - sy * side
     // Start beyond the plane's own bounding box.
     bullets.push(new Bullet3D(x, Math.max(1, y), z, sy * cp * 55, sp * 55, cy * cp * 55, 12, false, 14))
@@ -3416,25 +3634,40 @@ function drawAirstripRoad(markings: boolean) {
         }
     }
     if (!markings) {
-        let corner = route[1], half = airstripRoadWidth / 2
-        if (sphereVisible(corner.x, 0, corner.y, airstripRoadWidth)) groundPatch(corner.x - half, corner.y - half, corner.x + half, corner.y + half, 12)
+        let half = airstripRoadWidth / 2
+        for (let k = 1; k < route.length - 1; k++) {
+            let corner = route[k]
+            if (sphereVisible(corner.x, 0, corner.y, airstripRoadWidth)) groundPatch(corner.x - half, corner.y - half, corner.x + half, corner.y + half, 12)
+        }
     }
 }
 function drawRoads() {
-    let reach = activeRenderDistance + 100
-    let loX = Math.max(-mapSize / 2, cameraX - reach), hiX = Math.min(mapSize / 2, cameraX + reach)
-    let loZ = Math.max(-mapSize / 2, cameraZ - reach), hiZ = Math.min(mapSize / 2, cameraZ + reach)
+    let reach = planeBombView ? bombViewRadius : activeRenderDistance + 100
+    let cx = planeBombView ? bombViewTargetX : cameraX, cz = planeBombView ? bombViewTargetZ : cameraZ
+    let loX = Math.max(-mapSize / 2, cx - reach), hiX = Math.min(mapSize / 2, cx + reach)
+    let loZ = Math.max(-mapSize / 2, cz - reach), hiZ = Math.min(mapSize / 2, cz + reach)
     if (loX <= 28 && hiX >= -28) groundPatch(-28, loZ, 28, hiZ, 12)
     if (loZ <= 28 && hiZ >= -28) groundPatch(loX, -28, hiX, 28, 12)
     drawNeighborhoodRoads()
     drawAirstripRoad(false)
+    if (sphereVisible(militaryBaseX, 0, militaryBaseZ, 350)) groundPatch(militaryBaseX - 270, militaryBaseZ - 200, militaryBaseX + 270, militaryBaseZ + 200, 12)
+    let baseAccessX = runwayX + 820
+    if (sphereVisible(baseAccessX, 0, militaryBaseZ, 150)) groundPatch(baseAccessX - 20, militaryBaseZ - 26, militaryBaseX - 260, militaryBaseZ + 26, 12)
     let runwayVisible = sphereVisible(runwayX, 0, runwayZ, runwayLength / 2 + runwayWidth)
+    for (let z = apronSouthZ; z < apronNorthZ; z += 100) {
+        if (sphereVisible(runwayX + (apronInnerX + apronOuterX) / 2, 0, runwayZ + z + 50, 330)) groundPatch(runwayX + apronInnerX, runwayZ + z, runwayX + apronOuterX, runwayZ + Math.min(z + 100, apronNorthZ), 12)
+    }
     if (runwayVisible) groundPatch(runwayX - runwayWidth / 2, runwayZ - runwayLength / 2, runwayX + runwayWidth / 2, runwayZ + runwayLength / 2, 15)
     for (let face of renderQueue) fillPolygon(face.points, face.color)
     renderQueue = []
-    if (loX <= 28 && hiX >= -28) for (let i = Math.ceil(loZ / 35) * 35; i < hiZ; i += 35) { if (sphereVisible(0, 0.2, i + 9, 12)) line3D(vertex(0, 0.2, i), vertex(0, 0.2, Math.min(i + 18, hiZ)), 5) }
-    if (loZ <= 28 && hiZ >= -28) for (let i = Math.ceil(loX / 35) * 35; i < hiX; i += 35) { if (sphereVisible(i + 9, 0.2, 0, 12)) line3D(vertex(i, 0.2, 0), vertex(Math.min(i + 18, hiX), 0.2, 0), 5) }
-    drawAirstripRoad(true)
+    if (!bombViewFarDetail() && loX <= 28 && hiX >= -28) for (let i = Math.ceil(loZ / 35) * 35; i < hiZ; i += 35) { if (sphereVisible(0, 0.2, i + 9, 12)) line3D(vertex(0, 0.2, i), vertex(0, 0.2, Math.min(i + 18, hiZ)), 5) }
+    if (!bombViewFarDetail() && loZ <= 28 && hiZ >= -28) for (let i = Math.ceil(loX / 35) * 35; i < hiX; i += 35) { if (sphereVisible(i + 9, 0.2, 0, 12)) line3D(vertex(i, 0.2, 0), vertex(Math.min(i + 18, hiX), 0.2, 0), 5) }
+    if (!bombViewFarDetail()) drawAirstripRoad(true)
+    if (!bombViewFarDetail()) for (let offset of [300, -200, -700]) {
+        for (let x = apronInnerX + 8; x < aircraftParkingX - 100; x += 45) {
+            if (sphereVisible(runwayX + x, 0, runwayZ + offset, 35)) line3D(vertex(runwayX + x, 0.2, runwayZ + offset), vertex(runwayX + x + 25, 0.2, runwayZ + offset), 5)
+        }
+    }
     if (runwayVisible) {
         let a = runwayZ - runwayLength / 2, b = runwayZ + runwayLength / 2
         for (let i = a + 20; i < b - 20; i += 45) line3D(vertex(runwayX, 0.2, i), vertex(runwayX, 0.2, i + 25), 1)
@@ -3544,7 +3777,7 @@ function npcPart(
     addBox(
         list,
         npc.x + x * c + z * s,
-        y,
+        npcFeet(npc) + y,
         npc.z - x * s + z * c,
         w, h, d,
         npc.yaw,
@@ -3554,19 +3787,24 @@ function npcPart(
 
 function drawNPCs() {
     for (let npc of npcs) {
-        if (!sphereVisible(npc.x, 16, npc.z, 25)) continue
+        if (!sphereVisible(npc.x, npcFeet(npc) + 16, npc.z, 25)) continue
         if (npc.health <= 0) {
             continue
         }
 
         let model: Face[] = []
-        let shirt = npc.hostile ? 10 : 7
+        let shirt = npc.towerGuard ? 11 : npc.military ? 6 : npc.hostile ? 10 : 7
         let stride = 0
 
         if (npc.moving) {
             stride = Math.sin(npc.walkCycle) * ((npc.hostile && npc.health < 100) || (!npc.hostile && game.runtime() < npc.panicEnd) ? 6 : 3)
         }
 
+        if (bombViewFarDetail()) {
+            addBox(model, npc.x, npcFeet(npc), npc.z, 10, 30, 8, npc.yaw, shirt, shirt, shirt)
+            for (let f of model) queueFace(f)
+            continue
+        }
         // Legs
         npcPart(model, npc,
             -2.5, 0, stride,
@@ -3604,7 +3842,7 @@ function drawNPCs() {
         if (npc.hostile) {
             npcPart(model, npc,
                 7, 18, 6,
-                3, 3, 11, 15)
+                3, 3, npc.military ? 11 : npc.weaponClass == 1 ? 7 : npc.weaponClass == 2 ? 16 : 11, 15)
 
             npcPart(model, npc,
                 7, 14, 3,
@@ -3621,9 +3859,9 @@ function spawnNPC(
     z: number,
     hostile: boolean
 ) {
-    npcs.push(new NPC3D(
-        x, z, hostile, x, z
-    ))
+    let npc = new NPC3D(x, z, hostile, x, z)
+    if (hostile) npc.weaponClass = npcs.length % 3
+    npcs.push(npc)
 }
 
 function createNPCs() {
@@ -3639,19 +3877,50 @@ function createNPCs() {
     spawnNPC(-160, 200, true)
     spawnNPC(200, -250, true)
     spawnNPC(-300, -150, true)
+    for (let offset of [-150, -60, 30, 120]) {
+        let n = new NPC3D(militaryBaseX + offset, militaryBaseZ + 35, true, militaryBaseX + offset, militaryBaseZ + 35)
+        n.military = true
+        npcs.push(n)
+    }
+    for (let side of [-1, 1]) {
+        let x = militaryBaseX - 250, z = militaryBaseZ + side * 180
+        let guard = new NPC3D(x, z, true, x, z)
+        guard.military = true
+        guard.towerGuard = true
+        guard.platformY = 78
+        npcs.push(guard)
+    }
+    // Three pedestrians per hillside neighborhood, on clear roadside ground.
+    for (let h of hills) {
+        let count = 0
+        for (let i = 0; i < 32 && count < 3; i++) {
+            let x = h.x + (i % 2 == 0 ? 28 : -28)
+            let z = h.z - 150 + Math.floor(i / 2) * 20
+            if (!canNPCMove(x, z)) continue
+            spawnNPC(x, z, count == 2)
+            count += 1
+            i += 5
+        }
+    }
+}
+function npcFeet(npc: NPC3D): number {
+    return npc.towerGuard ? npc.platformY : npcGround(npc.x, npc.z)
+}
+function npcGround(x: number, z: number): number {
+    return Math.max(0, hillSurface(x, z))
 }
 function canNPCMove(
     x: number,
     z: number
 ): boolean {
     let radius = 6
-    if (raisedOverlap(x, 0, z, radius, 31)) return false
-    // NPCs have no vertical movement: route around hills and ramp footprints.
-    if (hillSurface(x, z) > 0.5) return false
+    let ground = npcGround(x, z)
+    if (raisedOverlap(x, ground, z, radius, 31)) return false
+    // Hills are walkable; keep pedestrians off stunt ramps.
     for (let r of ramps) {
         if (rampHeightAt(r, x, z, radius) >= 0) return false
     }
-    if (barrelBlocksCharacter(x, 0, z, radius)) return false
+    if (barrelBlocksCharacter(x, ground, z, radius)) return false
 
     if (
         Math.abs(x) > mapSize / 2 - radius ||
@@ -3671,9 +3940,9 @@ function canNPCMove(
         }
     }
 
-    if (parkedVehicleAt(x, 0, z, radius)) return false
+    if (parkedVehicleAt(x, ground, z, radius, 31)) return false
     // Avoid the active vehicle only if it overlaps ground-level NPCs.
-    if (vehicleAltitude < 31 && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, radius)) return false
+    if (vehicleAltitude < ground + 31 && vehicleAltitude + airHeight(vehicleKind, planeType) > ground && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, radius, planeType)) return false
 
     return true
 }
@@ -3689,14 +3958,14 @@ function moveNPC(
         npc.z + Math.cos(npc.yaw) * speed
 
     npc.moving = false
-    pushCharacterBarrels(npc.x, npc.z, newX, 0, npc.z, 6)
+    pushCharacterBarrels(npc.x, npc.z, newX, npcGround(newX, npc.z), npc.z, 6)
 
     if (Math.abs(newX - npc.x) > 0.001 && canNPCMove(newX, npc.z)) {
         npc.x = newX
         npc.moving = true
     }
 
-    pushCharacterBarrels(npc.x, npc.z, npc.x, 0, newZ, 6)
+    pushCharacterBarrels(npc.x, npc.z, npc.x, npcGround(npc.x, newZ), newZ, 6)
     if (Math.abs(newZ - npc.z) > 0.001 && canNPCMove(npc.x, newZ)) {
         npc.z = newZ
         npc.moving = true
@@ -3829,8 +4098,8 @@ function reloadGun() {
     reloadEnd = game.runtime() + reloadTime
 }
 function updateGun() {
-    if (!inCar || vehicleKind != 5 || carHealth <= 0 || vehicleGrounded || planeBombAmmo <= 0) planeBombView = false
-    let pressingRight = browserEvents.MouseRight.isPressed()
+    if (!inCar || vehicleKind != 5 || carHealth <= 0 || vehicleGrounded || planeBombAmmo <= 0 || planeType == 1) planeBombView = false
+    let pressingRight = !fullMapOpen && !mapMouseBlocked && browserEvents.MouseRight.isPressed()
 
     if (pressingRight && !lastRightClick) {
         if (inCar && vehicleKind == 3) {
@@ -3852,7 +4121,8 @@ function updateGun() {
                 targetCameraDistance = heliSavedDistance
             }
         } else if (inCar && vehicleKind == 5 && (!vehicleGrounded || planeBombView)) {
-            planeBombView = !planeBombView && planeBombAmmo > 0 && !vehicleGrounded
+            bombViewLastPoint = null
+            planeBombView = !planeBombView && planeBombAmmo > 0 && !vehicleGrounded && planeType != 1
         } else if (inCar && (vehicleKind == 2 || vehicleKind == 5)) {
             firstPerson = !firstPerson
             targetCameraDistance = firstPerson ? 0 : 100
@@ -3901,7 +4171,7 @@ function updateGun() {
         reloading = false
     }
 
-    if (browserEvents.MouseLeft.isPressed()) {
+    if ((!fullMapOpen && !mapMouseBlocked && browserEvents.MouseLeft.isPressed())) {
         shootGun()
     }
 
@@ -3992,6 +4262,7 @@ function updateBullets() {
                 break
             }
             if (hitBikeSegment(b.x, b.y, b.z, nx, ny, nz, b.damage)) { hit = true; break }
+            if (hitCivilianAirSegment(b.x, b.y, b.z, nx, ny, nz, b.damage)) { hit = true; break }
             b.x = nx; b.y = ny; b.z = nz
 
             if (hitExplosiveObjects(b.x, b.y, b.z, b.damage)) {
@@ -4012,8 +4283,8 @@ function updateBullets() {
                     if (
                         Math.abs(b.x - npc.x) < 7 &&
                         Math.abs(b.z - npc.z) < 7 &&
-                        b.y >= 0 &&
-                        b.y <= 31
+                        b.y >= npcFeet(npc) &&
+                        b.y <= npcFeet(npc) + 31
                     ) {
                         damageNPC(npc, b.damage)
                         if (b.civilianEncounter && npc.health > 0) {
@@ -4047,6 +4318,7 @@ function updateBullets() {
                 }
             }
 
+            if (!hit && hitCorpseSegment(b.x - b.vx / steps, b.y - b.vy / steps, b.z - b.vz / steps, b.x, b.y, b.z)) hit = true
             if (hit) {
                 break
             }
@@ -4059,7 +4331,7 @@ function updateBullets() {
 
     // Player respawn
     if (playerHealth <= 0) {
-        let body = new FallenNPC(playerX, playerZ, playerYaw, false, game.runtime() + 30000)
+        let body = new FallenNPC(playerX, playerZ, playerYaw, false, game.runtime() + corpseLifetime)
         body.y = playerY
         body.vy = velocityY
         bodies.push(body)
@@ -4087,7 +4359,7 @@ function updateBullets() {
 }
 function npcShoot(npc: NPC3D) {
     let dx = playerX - npc.x
-    let dy = (inCar ? vehicleAltitude + vehicleHeights[vehicleKind] * 0.5 : playerY + getPlayerHeight() * 0.65) - 19
+    let dy = (inCar ? vehicleAltitude + airHeight(vehicleKind, planeType) * 0.5 : playerY + getPlayerHeight() * 0.65) - (npcFeet(npc) + 19)
     let dz = playerZ - npc.z
 
     let length = Math.sqrt(
@@ -4099,18 +4371,22 @@ function npcShoot(npc: NPC3D) {
     }
 
     let speed = 12
-    scareCivilians(npc.x, 19, npc.z, gunfirePanicRadius)
+    let hitDamage = 8
+    if (!npc.military) {
+        hitDamage = npc.weaponClass == 0 ? 10 : npc.weaponClass == 1 ? 6 : 18
+    }
+    scareCivilians(npc.x, npcFeet(npc) + 19, npc.z, gunfirePanicRadius)
 
     bullets.push(new Bullet3D(
         npc.x + Math.sin(npc.yaw) * 8,
-        19,
+        npcFeet(npc) + 19,
         npc.z + Math.cos(npc.yaw) * 8,
         dx / length * speed,
         dy / length * speed,
         dz / length * speed,
-        8,
+        hitDamage,
         true,
-        45
+        npc.towerGuard ? 110 : 45
     ))
 }
 
@@ -4120,7 +4396,7 @@ function scareCivilians(x: number, y: number, z: number, radius: number) {
         if (npc.hostile || npc.health <= 0) continue
         let dx = npc.x - x
         let dz = npc.z - z
-        let dy = 15 - y
+        let dy = npcFeet(npc) + 15 - y
         if (dx * dx + dy * dy + dz * dz <= radius * radius) {
             npc.panicX = x
             npc.panicZ = z
@@ -4160,10 +4436,10 @@ function updateNPCEncounter(npc: NPC3D, now: number): boolean {
     if (d > 65) moveNPC(npc, enemySpeed)
     else npc.moving = false
     if (d > 9 && d < npcEncounterRange && now >= npc.nextShot) {
-        let b = new Bullet3D(npc.x + dx / d * 8, 19, npc.z + dz / d * 8, dx / d * 12, 0, dz / d * 12, 8, true, 45)
+        let b = new Bullet3D(npc.x + dx / d * 8, npcFeet(npc) + 19, npc.z + dz / d * 8, dx / d * 12, (npcGround(other.x, other.z) - npcFeet(npc)) / d * 12, dz / d * 12, 8, true, 45)
         b.civilianEncounter = true
         bullets.push(b)
-        scareCivilians(npc.x, 19, npc.z, gunfirePanicRadius)
+        scareCivilians(npc.x, npcFeet(npc) + 19, npc.z, gunfirePanicRadius)
         npc.nextShot = now + randint(900, 1700)
     }
     return true
@@ -4176,7 +4452,7 @@ function updateNPCs() {
         if (npc.health <= 0) {
             if (
                 now >= npc.respawnTime &&
-                canNPCMove(npc.spawnX, npc.spawnZ)
+                (npc.towerGuard || canNPCMove(npc.spawnX, npc.spawnZ))
             ) {
                 npc.x = npc.spawnX
                 npc.z = npc.spawnZ
@@ -4202,12 +4478,21 @@ function updateNPCs() {
         )
 
         // Freeze remote AI, but keep it active around the chase camera target too.
-        let nearby = distance <= npcSimulationDistance
+        let nearby = distance <= (npc.towerGuard ? towerGuardRange : npcSimulationDistance)
         if (agmCameraActive && agmCameraTarget) {
             let mx = npc.x - agmCameraTarget.x, mz = npc.z - agmCameraTarget.z
             if (mx * mx + mz * mz <= npcSimulationDistance * npcSimulationDistance) nearby = true
         }
         if (!nearby) { npc.moving = false; continue }
+        if (npc.towerGuard) {
+            npc.moving = false
+            npc.yaw = Math.atan2(dx, dz)
+            if (distance < towerGuardRange && now >= npc.nextShot) {
+                npcShoot(npc)
+                npc.nextShot = now + 2200
+            }
+            continue
+        }
         if (Math.abs(npc.knockX) + Math.abs(npc.knockZ) > 0.15) {
             if (canNPCMove(npc.x + npc.knockX, npc.z)) npc.x += npc.knockX
             if (canNPCMove(npc.x, npc.z + npc.knockZ)) npc.z += npc.knockZ
@@ -4233,7 +4518,7 @@ function updateNPCs() {
         }
         let angry = npc.hostile && npc.health < 100
         // Entering a vehicle does not by itself make a holstered player threatening.
-        if (npc.hostile && (gunEquipped || angry) &&
+        if (npc.hostile && (npc.military || gunEquipped || angry) &&
             (angry || distance < enemyRange)) {
 
             npc.encounterTarget = -1
@@ -4257,14 +4542,23 @@ function updateNPCs() {
                 }
 
                 npc.nextShot =
-                    now + (angry ? randint(550, 900) : randint(900, 1700))
+                    now + (npc.military ? (angry ? randint(550, 900) : randint(900, 1700)) : npc.weaponClass == 1 ? randint(280, 450) : npc.weaponClass == 2 ? randint(1300, 1700) : randint(650, 950))
             }
         } else {
+            if (npc.military) {
+                let px = npc.spawnX + (npc.patrolIndex == 1 || npc.patrolIndex == 2 ? 35 : -35)
+                let pz = militaryBaseZ + (npc.patrolIndex < 2 ? 35 : 75)
+                let dx = px - npc.x, dz = pz - npc.z
+                if (dx * dx + dz * dz < 16) npc.patrolIndex = (npc.patrolIndex + 1) % 4
+                else { npc.yaw = Math.atan2(dx, dz); moveNPC(npc, npcSpeed); if (!npc.moving) npc.patrolIndex = (npc.patrolIndex + 1) % 4 }
+                continue
+            }
             if (npc.hostile && updateNPCEncounter(npc, now)) continue
             // Random wandering
             if (now >= npc.nextTurn) {
-                npc.yaw += randint(-180, 180) *
-                    Math.PI / 180
+                let hx = npc.spawnX - npc.x, hz = npc.spawnZ - npc.z
+                if (npcGround(npc.spawnX, npc.spawnZ) > 0 && hx * hx + hz * hz > 180 * 180) npc.yaw = Math.atan2(hx, hz) + randint(-30, 30) * Math.PI / 180
+                else npc.yaw += randint(-180, 180) * Math.PI / 180
 
                 npc.nextTurn =
                     now + randint(1000, 3500)
@@ -4336,31 +4630,57 @@ function drawFirstPersonGun() {
         canvas.fillCircle(fx, fy, 2, 1)
     }
 }
+// Sparse depth testing: only test pixels occupied by bullets, not the entire screen.
+function bulletPixel(x: number, y: number, invDepth: number, color: number) {
+    if (x < 0 || x > 159 || y < 0 || y > 119 || invDepth <= 0) return
+    for (let f of renderQueue) {
+        if (!f.depthValid || x < f.minX || x > f.maxX || y < f.minY || y > f.maxY) continue
+        if (f.invA * x + f.invB * y + f.invC <= invDepth + 0.00001) continue
+        // Match the scanline coverage used by fillPolygon.
+        let left = 100000, right = -100000
+        for (let i = 0; i < f.points.length; i++) {
+            let a = f.points[i], b = f.points[(i + 1) % f.points.length]
+            if ((a.y <= y && b.y > y) || (b.y <= y && a.y > y)) {
+                let cross = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)
+                left = Math.min(left, cross); right = Math.max(right, cross)
+            }
+        }
+        if (x >= left && x <= right) return
+    }
+    canvas.setPixel(x, y, color)
+}
 function drawBullets() {
     for (let b of bullets) {
-        let color = 5
-
-        // Longer bullet trail
-        line3D(
-            vertex(
-                b.trailX, b.trailY, b.trailZ
-            ),
-            vertex(b.x, b.y, b.z),
-            color
-        )
-
-        // Visible bullet head
-        let p = cameraSpace(
-            vertex(b.x, b.y, b.z)
-        )
-
-        if (p.z > nearPlane) {
-            let screen = project(p)
-            let x = Math.round(screen.x)
-            let y = Math.round(screen.y)
-
-            canvas.fillCircle(x, y, 2, color)
-            canvas.fillCircle(x, y, 1, 1)
+        let p = cameraSpace(vertex(b.trailX, b.trailY, b.trailZ))
+        let q = cameraSpace(vertex(b.x, b.y, b.z))
+        if (p.z < nearPlane && q.z < nearPlane) continue
+        let headVisible = q.z >= nearPlane && q.z < activeRenderDistance
+        if (p.z < nearPlane) p = intersection(p, q)
+        if (q.z < nearPlane) q = intersection(q, p)
+        let a = project(p), c = project(q)
+        let dx = c.x - a.x, dy = c.y - a.y
+        let steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy))))
+        let lo = 0, hi = 1
+        // Restrict sampling to the screen, even for long near-plane trails.
+        if (Math.abs(dx) > 0.00001) {
+            let u = -a.x / dx, v = (159 - a.x) / dx
+            lo = Math.max(lo, Math.min(u, v)); hi = Math.min(hi, Math.max(u, v))
+        } else if (a.x < 0 || a.x > 159) continue
+        if (Math.abs(dy) > 0.00001) {
+            let u = -a.y / dy, v = (119 - a.y) / dy
+            lo = Math.max(lo, Math.min(u, v)); hi = Math.min(hi, Math.max(u, v))
+        } else if (a.y < 0 || a.y > 119) continue
+        for (let k = Math.ceil(lo * steps); k <= Math.floor(hi * steps); k++) {
+            let t = k / steps
+            let inv = (1 - t) / p.z + t / q.z
+            if (inv >= 1 / activeRenderDistance) bulletPixel(Math.round(a.x + dx * t), Math.round(a.y + dy * t), inv, 5)
+        }
+        if (headVisible) {
+            let x = Math.round(c.x), y = Math.round(c.y)
+            for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
+                let r = i * i + j * j
+                if (r <= 4) bulletPixel(x + i, y + j, 1 / q.z, r <= 1 ? 1 : 5)
+            }
         }
     }
 }
@@ -4372,12 +4692,12 @@ function drawNPCHealth() {
         }
 
         let p = cameraSpace(
-            vertex(npc.x, 35, npc.z)
+            vertex(npc.x, npcFeet(npc) + 35, npc.z)
         )
 
         let limit = Math.min(renderDistance, npcIndicatorRenderDistance)
         let dx = npc.x - cameraX
-        let dy = 35 - cameraY
+        let dy = npcFeet(npc) + 35 - cameraY
         let dz = npc.z - cameraZ
         if (dx * dx + dy * dy + dz * dz > limit * limit) continue
         if (p.z <= nearPlane || p.z >= renderDistance) continue
@@ -4599,9 +4919,9 @@ function segmentBox(ax: number, ay: number, az: number,
 }
 
 function npcVisible(npc: NPC3D): boolean {
-    if (rampSegmentTime(cameraX, cameraY, cameraZ, npc.x, 23, npc.z) >= 0) return false
+    if (rampSegmentTime(cameraX, cameraY, cameraZ, npc.x, npcFeet(npc) + 23, npc.z) >= 0) return false
     for (let obj of obstacles) {
-        if (segmentBox(cameraX, cameraY, cameraZ, npc.x, 23, npc.z,
+        if (segmentBox(cameraX, cameraY, cameraZ, npc.x, npcFeet(npc) + 23, npc.z,
             obj.x - obj.w / 2, 0, obj.z - obj.d / 2,
             obj.x + obj.w / 2, obj.h, obj.z + obj.d / 2)) return false
     }
@@ -4613,13 +4933,17 @@ function npcVisible(npc: NPC3D): boolean {
         let bx = npc.x - carX
         let bz = npc.z - carZ
         if (segmentBox(ax * c - az * s, cameraY, ax * s + az * c,
-            bx * c - bz * s, 23, bx * s + bz * c,
-            -carHalfWidth, vehicleAltitude, -carHalfLength, carHalfWidth, vehicleAltitude + vehicleHeights[vehicleKind], carHalfLength)) return false
+            bx * c - bz * s, npcFeet(npc) + 23, bx * s + bz * c,
+            -carHalfWidth, vehicleAltitude, -carHalfLength, carHalfWidth, vehicleAltitude + airHeight(vehicleKind, planeType), carHalfLength)) return false
     }
     return true
 }
 
+let corpseLifetime = 20000
+let corpseHitsToRemove = 3
+let corpseBlastDamageThreshold = 35
 class FallenNPC {
+    public hitsLeft = corpseHitsToRemove
     public y = 0
     public vy = 0
     constructor(public x: number, public z: number, public yaw: number,
@@ -4632,6 +4956,38 @@ class Loot3D {
 let bodies: FallenNPC[] = []
 let loot: Loot3D[] = []
 let coins = 0
+
+// Non-graphic cleanup; a corpse absorbs one hit per bullet.
+function hitCorpseSegment(ax: number, ay: number, az: number, bx: number, by: number, bz: number): boolean {
+    let best = 2
+    let index = -1
+    for (let i = 0; i < bodies.length; i++) {
+        let body = bodies[i]
+        let c = Math.cos(body.yaw), sn = Math.sin(body.yaw)
+        let dx = ax - body.x, dz = az - body.z
+        let ex = bx - body.x, ez = bz - body.z
+        let t = boxHitTime(dx * c - dz * sn, ay, dx * sn + dz * c, ex * c - ez * sn, by, ex * sn + ez * c, -10, body.y - 1, -16, 10, body.y + 6, 16)
+        if (t >= 0 && t < best) { best = t; index = i }
+    }
+    if (index < 0) return false
+    bodies[index].hitsLeft -= 1
+    if (bodies[index].hitsLeft <= 0) bodies.removeAt(index)
+    return true
+}
+function blastCorpses(x: number, y: number, z: number, radius: number, power: number) {
+    for (let i = bodies.length - 1; i >= 0; i--) {
+        let body = bodies[i]
+        let dx = body.x - x, dy = body.y + 3 - y, dz = body.z - z
+        let d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (d >= radius) continue
+        let damage = power * (1 - d / radius)
+        if (damage >= corpseBlastDamageThreshold) bodies.removeAt(i)
+        else if (damage > 0) {
+            body.hitsLeft -= 1
+            if (body.hitsLeft <= 0) bodies.removeAt(i)
+        }
+    }
+}
 
 function damageNPC(npc: NPC3D, amount: number) {
     if (npc.health <= 0) return
@@ -4647,10 +5003,10 @@ function damageNPC(npc: NPC3D, amount: number) {
         return
     }
     let now = game.runtime()
-    npc.respawnTime = now + 10000
+    npc.respawnTime = now + (npc.military ? militaryRespawnDelay : 10000)
     if (npc.hostile) kills += 1
-    let body = new FallenNPC(npc.x, npc.z, npc.yaw, npc.hostile, now + 30000)
-    body.y = 0
+    let body = new FallenNPC(npc.x, npc.z, npc.yaw, npc.hostile, now + corpseLifetime)
+    body.y = npcFeet(npc)
     body.vy = Math.min(3, Math.sqrt(npc.knockX * npc.knockX + npc.knockZ * npc.knockZ) * 0.4)
     bodies.push(body)
     loot.push(new Loot3D(npc.x, npc.z, randint(0, 2), now + 45000))
@@ -4662,12 +5018,13 @@ function checkCarNPCCollision(oldX: number, oldZ: number) {
     let dx = carX - oldX
     let dz = carZ - oldZ
     let speed = Math.sqrt(dx * dx + dz * dz)
-    if (speed < 1.5) return
+    if (speed < 0.05) return
     let c = Math.cos(carYaw)
     let s = Math.sin(carYaw)
     let now = game.runtime()
     for (let npc of npcs) {
         if (npc.health <= 0 || now - npc.lastCarHit < 700) continue
+        if (vehicleAltitude >= npcFeet(npc) + 31 || vehicleAltitude + airHeight(vehicleKind, planeType) <= npcFeet(npc)) continue
         let ax = oldX - npc.x
         let az = oldZ - npc.z
         let bx = carX - npc.x
@@ -4686,7 +5043,7 @@ function checkCarNPCCollision(oldX: number, oldZ: number) {
             npc.x = pushX
             npc.z = pushZ
         }
-        damageNPC(npc, Math.round(speed * 12))
+        damageNPC(npc, Math.max(1, Math.round(speed * 12)))
         carSpeed *= 0.9
         carVX *= 0.9
         carVZ *= 0.9
@@ -4753,6 +5110,7 @@ function drawLootAndBodies() {
         if (c.kind == 3) addBox(model, c.x, 6, c.z, 5, 1, 5, 0, 1, 1, 1)
     }
     for (let body of bodies) {
+        if (body.expires - game.runtime() < 2500 && Math.idiv(game.runtime(), 200) % 2 == 0) continue
         if (!sphereVisible(body.x, body.y + 3, body.z, 23)) continue
         let s = Math.sin(body.yaw)
         let c = Math.cos(body.yaw)
@@ -4765,8 +5123,8 @@ function drawLootAndBodies() {
         addBox(model, body.x - c * 8, body.y, body.z + s * 8, 4, 4, 12, body.yaw, shirt, shirt, shirt)
     }
     for (let item of loot) {
-        if (!sphereVisible(item.x, 6, item.z, 8)) continue
-        let y = 3 + Math.sin(game.runtime() / 200) * 2
+        if (!sphereVisible(item.x, npcGround(item.x, item.z) + 6, item.z, 8)) continue
+        let y = npcGround(item.x, item.z) + 3 + Math.sin(game.runtime() / 200) * 2
         let color = item.kind == 0 ? 5 : item.kind == 1 ? 11 : 7
         addBox(model, item.x, y, item.z, 6, 6, 6, game.runtime() / 500, color, color, color)
     }
@@ -4791,7 +5149,7 @@ function updateLoot() {
             loot.removeAt(i)
             continue
         }
-        if (!inCar && playerY < 12 && Math.abs(playerX - item.x) < 15 && Math.abs(playerZ - item.z) < 15) {
+        if (!inCar && Math.abs(playerY - npcGround(item.x, item.z)) < 12 && Math.abs(playerX - item.x) < 15 && Math.abs(playerZ - item.z) < 15) {
             if (item.kind == 0) coins += 10
             else if (item.kind == 1) {
                 reserveAmmo += enemyAmmoAmounts[weaponIndex]
@@ -4814,6 +5172,8 @@ let carHealth = 150
 let carRepairAt = 0
 
 class FlyingExplosive {
+    public tankDamage = 0
+    public tankRadius = 0
     public planeBomb = false
     public guidedGame = false
     public smokeTrail: Vec3[] = []
@@ -4837,12 +5197,15 @@ class ExplosiveBarrel {
     public tipped = false
     constructor(public x: number, public z: number) { }
 }
+let bombEffectScale = 2
 class BlastEffect {
+    public large = false
     public age = 0
     constructor(public x: number, public y: number, public z: number,
         public radius: number) { }
 }
 class BlastParticle {
+    public large = false
     public age = 0
     constructor(public x: number, public y: number, public z: number,
         public vx: number, public vy: number, public vz: number,
@@ -4894,9 +5257,9 @@ function barrelCanMove(b: ExplosiveBarrel, x: number, z: number): boolean {
     for (let npc of npcs) {
         if (npc.health > 0 && b.y < 31 && b.y + barrelHeight(b) > 0 && barrelApproaches(b, x, z, npc.x, npc.z, r + 6)) return false
     }
-    if (b.y < vehicleAltitude + vehicleHeights[vehicleKind] && b.y + barrelHeight(b) > vehicleAltitude && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, r) && barrelApproaches(b, x, z, carX, carZ, 100)) return false
+    if (b.y < vehicleAltitude + airHeight(vehicleKind, planeType) && b.y + barrelHeight(b) > vehicleAltitude && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, r, planeType) && barrelApproaches(b, x, z, carX, carZ, 100)) return false
     for (let v of parkedVehicles) {
-        if (b.y < v.altitude + vehicleHeights[v.kind] && b.y + barrelHeight(b) > v.altitude && vehiclePointOverlap(v.kind, v.x, v.z, v.yaw, x, z, r) && barrelApproaches(b, x, z, v.x, v.z, 100)) return false
+        if (b.y < v.altitude + airHeight(v.kind, v.airType) && b.y + barrelHeight(b) > v.altitude && vehiclePointOverlap(v.kind, v.x, v.z, v.yaw, x, z, r, v.airType) && barrelApproaches(b, x, z, v.x, v.z, 100)) return false
     }
     return true
 }
@@ -5026,12 +5389,12 @@ function throwEnemyGrenade(npc: NPC3D) {
     let distance = Math.sqrt(dx * dx + dz * dz)
     if (distance < 1) return
     explosives.push(new FlyingExplosive(npc.x + dx / distance * 10,
-        19, npc.z + dz / distance * 10,
+        npcFeet(npc) + 19, npc.z + dz / distance * 10,
         dx / distance * 4, 4.5, dz / distance * 4, grenadeFuse, false, true))
 }
 
 function pointInCar(x: number, y: number, z: number): boolean {
-    return vehicleBodyHit(vehicleKind, carX, vehicleAltitude, carZ, carYaw, x, y, z, 0, 0)
+    return vehicleBodyHit(vehicleKind, carX, vehicleAltitude, carZ, carYaw, x, y, z, 0, 0, planeType, planePitch, planeRoll)
 }
 
 function damageCar(amount: number) {
@@ -5063,15 +5426,17 @@ function damageCar(amount: number) {
     explodeAt(carX, blastY, carZ, 100, 130, false)
 }
 
+// Game balance: barrel blasts deal extra damage to destructible wall panels.
+let barrelWallDamageMultiplier = 2.5
 function destroyBarrel(barrel: ExplosiveBarrel) {
     if (!barrel.alive) return
     barrel.alive = false
-    explodeAt(barrel.x, barrel.y + barrelHeight(barrel) / 2, barrel.z, 65, 100, false)
+    explodeAt(barrel.x, barrel.y + barrelHeight(barrel) / 2, barrel.z, 65, 100, false, barrelWallDamageMultiplier)
 }
 
 function hitExplosiveObjects(x: number, y: number, z: number, damage: number): boolean {
     for (let v of parkedVehicles) {
-        if (v.health > 0 && vehicleBodyHit(v.kind, v.x, v.altitude, v.z, v.yaw, x, y, z, 0, 0)) {
+        if (v.health > 0 && vehicleBodyHit(v.kind, v.x, v.altitude, v.z, v.yaw, x, y, z, 0, 0, v.airType, v.pitch, v.roll)) {
             hurtParked(v, damage)
             return true
         }
@@ -5105,7 +5470,8 @@ function hurtParked(v: ParkedVehicle, damage: number) {
         explodeAt(v.x, v.altitude + 10, v.z, 80, 100, false)
     }
 }
-function explodeAt(x: number, y: number, z: number, radius: number, power: number, enemy: boolean) {
+function explodeAt(x: number, y: number, z: number, radius: number, power: number, enemy: boolean, wallMultiplier: number = 1, large: boolean = false) {
+    blastCorpses(x, y, z, radius, power)
     scareCivilians(x, y, z, Math.max(gunfirePanicRadius, radius * 2))
     for (let b of breakableWalls) {
         if (b.health <= 0) continue
@@ -5114,27 +5480,38 @@ function explodeAt(x: number, y: number, z: number, radius: number, power: numbe
         let dz = Math.max(0, Math.abs(z - o.z) - o.d / 2)
         let dy = Math.max(0, Math.max(-y, y - o.h))
         let d = Math.sqrt(dx * dx + dy * dy + dz * dz)
-        if (d < radius) hurtWall(b, Math.round(power * (1 - d / radius)))
+        if (d < radius) hurtWall(b, Math.round(power * wallMultiplier * (1 - d / radius)))
     }
     for (let v of parkedVehicles) {
         let dx = v.x - x, dz = v.z - z, dy = v.altitude + 10 - y
         let d = Math.sqrt(dx * dx + dz * dz + dy * dy)
         if (d < radius) hurtParked(v, Math.round(power * (1 - d / radius)))
     }
-    blastEffects.push(new BlastEffect(x, y, z, radius))
+    for (let a of civilianAircraft) {
+        if (a.health <= 0) continue
+        let dx = a.x - x, dy = a.y + 8 - y, dz = a.z - z
+        let d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        if (d < radius) hurtCivilianAircraft(a, Math.round(power * (1 - d / radius)))
+    }
+    let effect = new BlastEffect(x, y, z, radius)
+    effect.large = large
+    blastEffects.push(effect)
     if (blastEffects.length > 12) blastEffects.removeAt(0)
-    for (let i = 0; i < 20; i++) {
+    let spread = large ? bombEffectScale : 1
+    for (let i = 0; i < (large ? 44 : 20); i++) {
         let smoke = i >= 12
-        blastParticles.push(new BlastParticle(x, y + 3, z,
-            randint(-40, 40) / 10, randint(15, 65) / 10, randint(-40, 40) / 10,
-            smoke ? randint(30, 48) : randint(10, 20), smoke))
+        let particle = new BlastParticle(x, y + 3, z,
+            randint(-40, 40) / 10 * spread, randint(15, 65) / 10 * spread, randint(-40, 40) / 10 * spread,
+            smoke ? (large ? randint(65, 110) : randint(30, 48)) : (large ? randint(22, 38) : randint(10, 20)), smoke)
+        particle.large = large
+        blastParticles.push(particle)
     }
     while (blastParticles.length > 100) blastParticles.removeAt(0)
     for (let npc of npcs) {
         if (npc.health <= 0 || (enemy && npc.hostile)) continue
         let dx = npc.x - x
         let dz = npc.z - z
-        let dy = 15 - y
+        let dy = npcFeet(npc) + 15 - y
         let d = Math.sqrt(dx * dx + dy * dy + dz * dz)
         if (d >= radius) continue
         let strength = 1 - d / radius
@@ -5185,7 +5562,7 @@ function explosiveTouchesNPC(x: number, y: number, z: number, enemy: boolean): b
     if (enemy) return Math.abs(x - playerX) < 7 && Math.abs(z - playerZ) < 7 &&
         y >= playerY && y <= playerY + getPlayerHeight()
     for (let npc of npcs) {
-        if (npc.health > 0 && Math.abs(x - npc.x) < 7 && Math.abs(z - npc.z) < 7 && y >= 0 && y <= 31) return true
+        if (npc.health > 0 && Math.abs(x - npc.x) < 7 && Math.abs(z - npc.z) < 7 && y >= npcFeet(npc) && y <= npcFeet(npc) + 31) return true
     }
     return false
 }
@@ -5210,6 +5587,10 @@ function projectileSolidTime(ax: number, ay: number, az: number, bx: number, by:
     }
     let rt = rampSegmentTime(ax, ay, az, bx, by, bz)
     if (rt >= 0 && rt < best) best = rt
+    for (let a of civilianAircraft) {
+        let t = civilianAirHitTime(a, ax, ay, az, bx, by, bz)
+        if (t >= 0 && t < best) best = t
+    }
     return best <= 1 ? best : -1
 }
 // Wrecks settle on the first surface below them, including rooftops.
@@ -5228,7 +5609,7 @@ function wreckFloor(x: number, z: number, y: number): number {
 // Conservative footprint collision for vehicles not currently selected.
 function parkedCanCoast(v: ParkedVehicle, x: number, z: number): boolean {
     let c = Math.abs(Math.cos(v.yaw)), sn = Math.abs(Math.sin(v.yaw))
-    let hw = vehicleHalfWidths[v.kind], hl = vehicleHalfLengths[v.kind]
+    let hw = airHalfWidth(v.kind, v.airType), hl = airHalfLength(v.kind, v.airType)
     let ex = hw * c + hl * sn, ez = hw * sn + hl * c
     if (Math.abs(x) + ex > mapSize / 2 || Math.abs(z) + ez > mapSize / 2) return false
     if (!vehicleRampClear(v.x, v.z, x, z, v.altitude, v.yaw, hw, hl, v.kind != 3 && v.altitude <= wreckFloor(v.x, v.z, v.altitude) + 0.01)) return false
@@ -5236,29 +5617,30 @@ function parkedCanCoast(v: ParkedVehicle, x: number, z: number): boolean {
         if (v.altitude < o.h - 0.01 && Math.abs(x - o.x) < o.w / 2 + ex && Math.abs(z - o.z) < o.d / 2 + ez) return false
     }
     for (let o of raisedSolids) {
-        if (v.altitude < o.top - 0.01 && v.altitude + vehicleHeights[v.kind] > o.bottom && Math.abs(x - o.x) < o.w / 2 + ex && Math.abs(z - o.z) < o.d / 2 + ez) return false
+        if (v.altitude < o.top - 0.01 && v.altitude + airHeight(v.kind, v.airType) > o.bottom && Math.abs(x - o.x) < o.w / 2 + ex && Math.abs(z - o.z) < o.d / 2 + ez) return false
     }
     for (let o of parkedVehicles) {
-        if (o == v || v.altitude >= o.altitude + vehicleHeights[o.kind] || v.altitude + vehicleHeights[v.kind] <= o.altitude) continue
-        if (Math.abs(x - o.x) < ex + vehicleHalfWidths[o.kind] && Math.abs(z - o.z) < ez + vehicleHalfLengths[o.kind]) {
+        if (o == v || v.altitude >= o.altitude + airHeight(o.kind, o.airType) || v.altitude + airHeight(v.kind, v.airType) <= o.altitude) continue
+        if (Math.abs(x - o.x) < ex + airHalfWidth(o.kind, o.airType) && Math.abs(z - o.z) < ez + airHalfLength(o.kind, o.airType)) {
             let speed = impactPower(v.vx, v.vz, o.vx, o.vz, o.x - v.x, o.z - v.z)
             if (v.health > 0 && speed > 2 && game.runtime() - lastVehicleImpact >= vehicleImpactCooldown) { lastVehicleImpact = game.runtime(); hurtParked(o, collisionDamage(speed, vehicleMass[o.kind], vehicleMass[v.kind])); hurtParked(v, collisionDamage(speed, vehicleMass[v.kind], vehicleMass[o.kind])) }
             return false
         }
     }
-    if (v.altitude < vehicleAltitude + vehicleHeights[vehicleKind] && v.altitude + vehicleHeights[v.kind] > vehicleAltitude && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, Math.max(hw, hl))) {
+    if (v.altitude < vehicleAltitude + airHeight(vehicleKind, planeType) && v.altitude + airHeight(v.kind, v.airType) > vehicleAltitude && vehiclePointOverlap(vehicleKind, carX, carZ, carYaw, x, z, Math.max(hw, hl), planeType)) {
         let speed = impactPower(v.vx, v.vz, carVX, carVZ, carX - v.x, carZ - v.z)
         if (v.health > 0 && speed > 2 && game.runtime() - lastVehicleImpact >= vehicleImpactCooldown) { lastVehicleImpact = game.runtime(); damageCar(collisionDamage(speed, vehicleMass[vehicleKind], vehicleMass[v.kind])); hurtParked(v, collisionDamage(speed, vehicleMass[v.kind], vehicleMass[vehicleKind])) }
         return false
     }
     for (let barrel of explosiveBarrels) {
-        if (barrel.alive && v.altitude < barrel.y + barrelHeight(barrel) && v.altitude + vehicleHeights[v.kind] > barrel.y && barrelOverlapsVehicle(barrel, x, z, v.yaw, hw, hl)) return false
+        if (barrel.alive && v.altitude < barrel.y + barrelHeight(barrel) && v.altitude + airHeight(v.kind, v.airType) > barrel.y && barrelOverlapsVehicle(barrel, x, z, v.yaw, hw, hl)) return false
     }
     return true
 }
 function updateHeliWreck() {
     if (inCar) return
     let oldFloor = wreckFloor(carX, carZ, vehicleAltitude)
+    let wasAirborne = vehicleAltitude > oldFloor + 0.01 || wreckFallSpeed > 0
     vehicleGrounded = vehicleAltitude <= oldFloor + 0.01 && wreckFallSpeed <= 0
     // Move in small steps before gravity; stop the blocked velocity component.
     for (let step = 0; step < 4; step++) {
@@ -5283,6 +5665,7 @@ function updateHeliWreck() {
         vehicleAltitude = Math.max(floor, vehicleAltitude + wreckFallSpeed)
     }
     if (vehicleAltitude <= floor + 0.01 && wreckFallSpeed <= 0) {
+        if (vehicleKind == 5 && carHealth > 0 && wasAirborne && (wreckFallSpeed < -3.5 || Math.abs(shortestAngle(planePitch)) > 0.45 || Math.abs(shortestAngle(planeRoll)) > 0.45)) damageCar(carHealth)
         let crash = wreckFalling && vehicleKind == 3 && carHealth <= 0
         wreckFalling = false; wreckFallSpeed = 0
         vehicleGrounded = true; vehicleVerticalVelocity = 0
@@ -5295,12 +5678,13 @@ function updateHeliWreck() {
     carSpeed = carVX * Math.sin(carYaw) + carVZ * Math.cos(carYaw)
 }
 function respawnHomeClear(x: number, z: number, kind: number, ignore: ParkedVehicle, active: boolean): boolean {
-    let r = Math.max(vehicleHalfWidths[kind], vehicleHalfLengths[kind]) + 8
+    let type = active ? planeType : ignore ? ignore.airType : 0
+    let r = Math.max(airHalfWidth(kind, type), airHalfLength(kind, type)) + 8
     if (playerY < 35 && Math.abs(playerX - x) < r && Math.abs(playerZ - z) < r) return false
     if (!active && vehicleAltitude < 35 && Math.abs(carX - x) < r + carHalfLength && Math.abs(carZ - z) < r + carHalfLength) return false
     for (let v of parkedVehicles) {
         if (v == ignore || v.altitude >= 35) continue
-        let gap = r + Math.max(vehicleHalfWidths[v.kind], vehicleHalfLengths[v.kind])
+        let gap = r + Math.max(airHalfWidth(v.kind, v.airType), airHalfLength(v.kind, v.airType))
         if (Math.abs(v.x - x) < gap && Math.abs(v.z - z) < gap) return false
     }
     for (let t of trafficCars) if (Math.abs(t.x - x) < r + 21 && Math.abs(t.z - z) < r + 21) return false
@@ -5311,7 +5695,7 @@ function resetAircraftAfterRespawn(kind: number) {
     if (kind == 5) {
         planeThrottle = 0; planePitch = 0; planeRoll = 0; planePitchVelocity = 0
         planeGear = true; planeGearTravel = 1; planeFlaps = false; planeFlapTravel = 0
-        planeGunAmmo = planeGunCapacity; planeBombAmmo = 2
+        planeGunAmmo = planeType == 2 ? 0 : planeGunCapacity; planeBombAmmo = planePayloadCapacity()
     }
     if (kind == 3) {
         heliHoverEnabled = false; heliVerticalVelocity = 0
@@ -5324,12 +5708,12 @@ function updateExplosives() {
         let onGround = v.altitude <= wreckFloor(v.x, v.z, v.altitude) + 0.01 && v.wreckFallSpeed <= 0
         for (let step = 0; step < 4; step++) {
             if (Math.abs(v.vx) > 0.01) {
-                pushVehicleBarrels(v.x, v.z, v.x + v.vx / 4, v.z, v.altitude, v.yaw, vehicleHalfWidths[v.kind], vehicleHalfLengths[v.kind], Math.abs(v.vx), v.kind)
+                pushVehicleBarrels(v.x, v.z, v.x + v.vx / 4, v.z, v.altitude, v.yaw, airHalfWidth(v.kind, v.airType), airHalfLength(v.kind, v.airType), Math.abs(v.vx), v.kind)
                 if (parkedCanCoast(v, v.x + v.vx / 4, v.z)) v.x += v.vx / 4
                 else v.vx = 0
             }
             if (Math.abs(v.vz) > 0.01) {
-                pushVehicleBarrels(v.x, v.z, v.x, v.z + v.vz / 4, v.altitude, v.yaw, vehicleHalfWidths[v.kind], vehicleHalfLengths[v.kind], Math.abs(v.vz), v.kind)
+                pushVehicleBarrels(v.x, v.z, v.x, v.z + v.vz / 4, v.altitude, v.yaw, airHalfWidth(v.kind, v.airType), airHalfLength(v.kind, v.airType), Math.abs(v.vz), v.kind)
                 if (parkedCanCoast(v, v.x, v.z + v.vz / 4)) v.z += v.vz / 4
                 else v.vz = 0
             }
@@ -5337,13 +5721,14 @@ function updateExplosives() {
         let rh = rampSurface(v.x, v.z)
         if (onGround && v.kind != 3 && rh > v.altitude) v.altitude = rh
         let floor = wreckFloor(v.x, v.z, v.altitude)
-        if (v.kind == 3) floor = Math.max(floor, heliRampFloor(v.x, v.z, v.altitude, v.yaw, vehicleHalfWidths[v.kind], vehicleHalfLengths[v.kind]))
+        if (v.kind == 3) floor = Math.max(floor, heliRampFloor(v.x, v.z, v.altitude, v.yaw, airHalfWidth(v.kind, v.airType), airHalfLength(v.kind, v.airType)))
         v.altitude = Math.max(floor, v.altitude)
         if (v.altitude > floor + 0.01 || v.wreckFallSpeed > 0 || v.wreckFalling) {
             v.wreckFallSpeed -= v.kind == 3 ? heliWreckGravity : vehicleGravity
             v.altitude = Math.max(floor, v.altitude + v.wreckFallSpeed)
         }
         if (v.altitude <= floor + 0.01 && v.wreckFallSpeed <= 0) {
+            if (v.kind == 5 && v.health > 0 && !onGround && (v.wreckFallSpeed < -3.5 || Math.abs(shortestAngle(v.pitch)) > 0.45 || Math.abs(shortestAngle(v.roll)) > 0.45)) hurtParked(v, v.health)
             let crash = v.wreckFalling && v.kind == 3 && v.health <= 0
             v.wreckFalling = false; v.wreckFallSpeed = 0
             if (crash) explodeAt(v.x, v.altitude + 6, v.z, 70, 90, false)
@@ -5355,8 +5740,10 @@ function updateExplosives() {
         if (!v.wreckFalling && v.altitude <= wreckFloor(v.x, v.z, v.altitude) + 0.01 && v.health <= 0 && game.runtime() >= v.repairAt && respawnHomeClear(v.homeX, v.homeZ, v.kind, v, false)) {
             v.x = v.homeX; v.z = v.homeZ; v.yaw = v.homeYaw
             v.altitude = 0; v.vx = 0; v.vz = 0; v.wreckFallSpeed = 0; v.wreckFalling = false
-            v.health = vehicleHP[v.kind]; v.repairAt = 0
-            resetAircraftAfterRespawn(v.kind)
+            v.health = defaultVehicleHealth(v.kind, v.airType, v.groundType); v.repairAt = 0
+            if (v.kind == 5) { v.airAmmo = v.airType == 1 ? 4 : v.airType == 2 ? 12 : 2; v.gunAmmo = v.airType == 2 ? 0 : planeGunCapacity }
+            v.pitch = 0; v.roll = 0
+            if (v.kind != 5) resetAircraftAfterRespawn(v.kind)
         }
     }
     let pressing = browserEvents.G.isPressed()
@@ -5368,7 +5755,7 @@ function updateExplosives() {
         wreckFallSpeed = 0; wreckFalling = false; vehicleGrounded = true
         vehicleVerticalVelocity = 0; vehicleFallPeak = 0
         groundVehiclePitch = 0; groundVehicleRoll = 0
-        carHealth = vehicleHP[vehicleKind]; carRepairAt = 0
+        carHealth = defaultVehicleHealth(vehicleKind, planeType, tankType); carRepairAt = 0
         resetAircraftAfterRespawn(vehicleKind)
     }
     for (let i = explosives.length - 1; i >= 0; i--) {
@@ -5440,13 +5827,13 @@ function updateExplosives() {
         }
         if (detonate) {
             explosives.removeAt(i)
-            explodeAt(e.x, Math.max(1, e.y), e.z, e.planeBomb ? rocketRadius * 1.5 : e.guidedGame ? rocketRadius * 1.3 : e.rocket ? rocketRadius : grenadeRadius,
-                e.planeBomb ? 240 : e.guidedGame ? 200 : e.rocket ? 135 : 110, e.enemy)
+            explodeAt(e.x, Math.max(1, e.y), e.z, e.tankRadius > 0 ? e.tankRadius : e.planeBomb ? rocketRadius * 1.5 : e.guidedGame ? rocketRadius * 1.3 : e.rocket ? rocketRadius : grenadeRadius,
+                e.tankDamage > 0 ? e.tankDamage : e.planeBomb ? 240 : e.guidedGame ? 200 : e.rocket ? 135 : 110, e.enemy, 1, e.planeBomb)
         }
     }
     for (let i = blastEffects.length - 1; i >= 0; i--) {
         blastEffects[i].age += 1
-        if (blastEffects[i].age > 16) blastEffects.removeAt(i)
+        if (blastEffects[i].age > (blastEffects[i].large ? 34 : 16)) blastEffects.removeAt(i)
     }
     if (carHealth < 85 && game.runtime() % 3 == 0 && blastParticles.length < 95) {
         blastParticles.push(new BlastParticle(carX, vehicleAltitude + 16, carZ, randint(-5, 5) / 10, 1.2, randint(-5, 5) / 10, 36, true))
@@ -5506,11 +5893,11 @@ function drawExplosiveModels() {
     for (let f of model) queueFace(f)
 }
 
-function drawBlastDot(x: number, y: number, z: number, size: number, color: number) {
+function drawBlastDot(x: number, y: number, z: number, size: number, color: number, large: boolean = false) {
     let p = cameraSpace(vertex(x, y, z))
     if (p.z <= nearPlane || p.z > activeRenderDistance) return
     let q = project(p)
-    let r = Math.max(1, Math.min(40, Math.round(size * focalLength / p.z)))
+    let r = Math.max(1, Math.min(large ? 100 : 40, Math.round(size * focalLength / p.z)))
     if (q.x + r < 0 || q.x - r > 159 || q.y + r < 0 || q.y - r > 119) return
     // Avoid drawing particles through buildings and ramps.
     if (rampSegmentTime(cameraX, cameraY, cameraZ, x, y, z) >= 0) return
@@ -5538,6 +5925,21 @@ function drawAGMVisuals() {
 
 function drawExplosionEffects() {
     for (let b of blastEffects) {
+        if (b.large) {
+            let size = b.radius * bombEffectScale * (0.10 + Math.min(b.age, 18) * 0.025)
+            let lift = 10 + b.age * 2.5
+            if (b.age < 22) {
+                drawBlastDot(b.x, b.y + lift, b.z, size, 2, true)
+                drawBlastDot(b.x, b.y + lift, b.z, size * 0.75, 4, true)
+                drawBlastDot(b.x, b.y + lift, b.z, size * 0.40, b.age < 5 ? 1 : 5, true)
+            }
+            for (let j = 0; j < 12; j++) {
+                let angle = j * Math.PI / 6
+                let spread = b.radius * bombEffectScale * (0.06 + b.age * 0.023)
+                drawBlastDot(b.x + Math.cos(angle) * spread, b.y + 9, b.z + Math.sin(angle) * spread, size * 0.16, b.age < 9 ? 5 : 13, true)
+            }
+            continue
+        }
         if (b.age < 9) {
             let size = b.radius * (0.09 + b.age * 0.035)
             drawBlastDot(b.x, b.y + 6, b.z, size, 2)
@@ -5557,7 +5959,7 @@ function drawExplosionEffects() {
     }
     for (let p of blastParticles) {
         let size = p.smoke ? 2 + p.age * 0.16 : 1.6
-        drawBlastDot(p.x, p.y, p.z, size, p.smoke ? (p.age < 12 ? 13 : 12) : (p.age < 5 ? 5 : 4))
+        drawBlastDot(p.x, p.y, p.z, size * (p.large ? bombEffectScale : 1), p.smoke ? (p.age < 12 ? 13 : 12) : (p.age < 5 ? 5 : 4), p.large)
     }
 }
 
@@ -5565,6 +5967,12 @@ function drawExplosionEffects() {
 
 // ---------- MULTIPLE VEHICLES ----------
 class ParkedVehicle {
+    public airType = 0
+    public groundType = 0
+    public airAmmo = 2
+    public gunAmmo = 240
+    public pitch = 0
+    public roll = 0
     public vx = 0
     public vz = 0
     public wreckFallSpeed = 0
@@ -5581,15 +5989,18 @@ class ParkedVehicle {
 let parkedVehicles: ParkedVehicle[] = []
 let vehicleKind = 0
 let vehicleAltitude = 0
+let tankType = 0
 let tankNextShot = 0
+let tankReloadTimes = [4500, 2800, 650]
+let vehicleMeshDetailDistance = 180
 let tankZoom = 1
 let tankZoomLevels = [1.6, 2.5, 4, 6]
 let vehicleNames = ["CAR", "BIKE", "TANK", "HELI", "TRUCK", "PLANE"]
 let vehicleHP = [150, 75, 500, 200, 250, 180]
 // Body collision sizes; helicopter rotor blades are visual only.
-let vehicleHalfWidths = [14, 6, 19, 21, 16, 32]
-let vehicleHalfLengths = [21, 14, 24, 55, 24, 34]
-let vehicleHeights = [25, 17, 25, 42, 25, 29]
+let vehicleHalfWidths = [14, 6, 22, 21, 16, 32]
+let vehicleHalfLengths = [21, 14, 28, 55, 24, 34]
+let vehicleHeights = [25, 17, 29, 42, 25, 29]
 let heliModelScale = 1.5
 // Arcade helicopter flight tuning
 let heliAcceleration = 0.008
@@ -5635,17 +6046,105 @@ let planeBodyParts: number[][] = [
     [-24, 9, -5, 14, 2, 15, 13], [24, 9, -5, 14, 2, 15, 13],
     [0, 16, -25, 3, 13, 10, 13], [0, 17, -26, 22, 2, 8, 13]
 ]
+// Shared faceted mesh and collision cross-sections for the larger aircraft.
+class AirMeshPart {
+    constructor(public axis: number, public color: number, public stations: number[][]) { }
+}
+let detailedAirParts: AirMeshPart[][] = [[], [], []]
+function initDetailedAirParts() {
+    for (let type of [1, 2]) {
+        let heavy = type == 2, c = heavy ? 13 : 1
+        let parts = detailedAirParts[type]
+        let length = heavy ? 48 : 35
+        let w = heavy ? 9.5 : 5.5, h = heavy ? 7.5 : 5.5
+        parts.push(new AirMeshPart(0, c, [[-length, 0, 13, 2, 2], [-length + 9, 0, 14, w * 0.8, h * 0.8], [-length + 22, 0, 14, w, h], [length - 17, 0, 14, w, h], [length - 6, 0, 14, w * 0.55, h * 0.55], [length + 3, 0, 14, 0.5, 0.5]]))
+        parts.push(new AirMeshPart(0, 15, [[length - 28, 0, 19, 2, 1], [length - 23, 0, 20, w * 0.72, 4], [length - 13, 0, 20, w * 0.65, 3], [length - 8, 0, 19, 1, 1]]))
+        for (let side of [-1, 1]) {
+            let span = heavy ? 52 : 33
+            let wing = [[side * w, 1, 11, heavy ? 17 : 15, 2], [side * (span * 0.60), -5, 11, heavy ? 13 : 10, 1.5], [side * (span - 5), -12, 11, heavy ? 7 : 5, 1], [side * span, -13, 11, 4, 0.6]]
+            if (side < 0) wing.reverse()
+            parts.push(new AirMeshPart(1, c, wing))
+            // Tip paint shares the end section rather than adding overlapping faces.
+            let tail = [[side * 2, -length + 8, 16, 9, 1.5], [side * (heavy ? 18 : 13), -length + 3, 16, 4, 0.7]]
+            if (side < 0) tail.reverse()
+            parts.push(new AirMeshPart(1, c, tail))
+            let engineX = side * (heavy ? 27 : 8), er = heavy ? 4.5 : 3.5
+            parts.push(new AirMeshPart(0, 11, [[-25, engineX, 9, er * 0.8, er * 0.8], [-20, engineX, 9, er, er], [3, engineX, 9, er, er], [8, engineX, 9, er * 0.65, er * 0.65]]))
+            let finX = side * (heavy ? 5 : 7)
+            parts.push(new AirMeshPart(0, c, [[-length + 1, finX, 21, 1, 5], [-length + 8, finX, 23, 1.2, 10], [-length + 16, finX, 19, 1, 4]]))
+        }
+    }
+}
+function airSectionPoint(part: AirMeshPart, a: number[], j: number): Vec3 {
+    let angle = (j + 0.5) * Math.PI / 4
+    let u = a[1] + Math.cos(angle) * a[3], y = a[2] + Math.sin(angle) * a[4]
+    return part.axis == 0 ? vertex(u, y, a[0]) : vertex(a[0], y, u)
+}
+function drawDetailedAir(m: Face[], x: number, y: number, z: number, yaw: number, type: number, detail: boolean) {
+    let c = Math.cos(yaw), sn = Math.sin(yaw)
+    for (let part of detailedAirParts[type]) {
+        let rows: Vec3[][] = []
+        for (let a of part.stations) {
+            let row: Vec3[] = []
+            for (let j = 0; j < 8; j += detail ? 1 : 2) {
+                let v = airSectionPoint(part, a, j)
+                row.push(vertex(x + v.x * c + v.z * sn, y + v.y, z - v.x * sn + v.z * c))
+            }
+            rows.push(row)
+        }
+        for (let i = 0; i < rows.length - 1; i++) for (let j = 0; j < rows[i].length; j++) {
+            let n = (j + 1) % rows[i].length
+            let color = part.color
+            if (part.axis == 1 && Math.abs(part.stations[i][0]) >= (type == 2 ? 47 : 28) || part.axis == 1 && Math.abs(part.stations[i + 1][0]) >= (type == 2 ? 52 : 33)) color = type == 2 ? 4 : 8
+            quad(m, rows[i][j], rows[i + 1][j], rows[i + 1][n], rows[i][n], color)
+        }
+        for (let i of [0, rows.length - 1]) for (let j = 1; j < rows[i].length - 1; j++) triangle(m, rows[i][0], rows[i][j], rows[i][j + 1], part.color)
+    }
+}
+function detailedAirHit(type: number, lx: number, ly: number, lz: number, margin: number, height: number): boolean {
+    lx /= aircraftModelScale; ly /= aircraftModelScale; lz /= aircraftModelScale; margin /= aircraftModelScale
+    if (height >= 0) height /= aircraftModelScale
+    for (let part of detailedAirParts[type]) {
+        let along = part.axis == 0 ? lz : lx, across = part.axis == 0 ? lx : lz
+        for (let i = 0; i < part.stations.length - 1; i++) {
+            let a = part.stations[i], b = part.stations[i + 1]
+            if (along < a[0] - margin || along > b[0] + margin) continue
+            let t = clamp01((along - a[0]) / (b[0] - a[0]))
+            let center = a[1] + (b[1] - a[1]) * t, cy = a[2] + (b[2] - a[2]) * t
+            let w = a[3] + (b[3] - a[3]) * t + margin, h = a[4] + (b[4] - a[4]) * t + margin
+            let u = (across - center) / Math.max(0.1, w)
+            if (height < 0) { if (Math.abs(u) <= 0.924) return true; continue }
+            let v = (Math.max(ly, Math.min(ly + height, cy)) - cy) / Math.max(0.1, h)
+            if (Math.abs(u) <= 0.924 && Math.abs(v) <= 0.924 && Math.abs(u) + Math.abs(v) <= 1.307) return true
+        }
+    }
+    return false
+}
+function airHalfWidth(kind: number, type: number): number { return kind == 5 ? aircraftModelScale * (type == 2 ? 52 : type == 1 ? 34 : vehicleHalfWidths[kind]) : vehicleHalfWidths[kind] }
+function airHalfLength(kind: number, type: number): number { return kind == 5 ? aircraftModelScale * (type == 2 ? 51 : type == 1 ? 38 : vehicleHalfLengths[kind]) : vehicleHalfLengths[kind] }
+function airHeight(kind: number, type: number): number { return kind == 5 ? aircraftModelScale * (type != 0 ? 34 : vehicleHeights[kind]) : vehicleHeights[kind] }
+function defaultVehicleHealth(kind: number, airType: number = 0, groundType: number = 0): number {
+    if (kind == 5 && airType == 2) return 300
+    if (kind == 2) return groundType == 1 ? 380 : groundType == 2 ? 430 : 500
+    return vehicleHP[kind]
+}
+
 function planeDetailed(cx: number, cz: number): boolean {
     let dx = cx - playerX, dz = cz - playerZ
     return dx * dx + dz * dz <= planeDetailDistance * planeDetailDistance
 }
+// Original attack jet: landing gear and body support for pedestrian contact.
+let attackJetGearParts: number[][] = [[-12, 0, 0, 3, 4, 6], [12, 0, 0, 3, 4, 6], [0, 0, 23, 3, 4, 5]]
+
+
 function planeLocalHit(cx: number, cy: number, cz: number, yaw: number, x: number, y: number, z: number, margin: number, height: number): boolean {
     let dx = x - cx, dz = z - cz
     let lx = dx * Math.cos(yaw) - dz * Math.sin(yaw), lz = dx * Math.sin(yaw) + dz * Math.cos(yaw)
-    for (let p of planeBodyParts) {
-        if (height >= 0 && (y + height < cy + p[1] || y >= cy + p[1] + p[4])) continue
-        let ex = Math.max(0, Math.abs(lx - p[0]) - p[3] / 2)
-        let ez = Math.max(0, Math.abs(lz - p[2]) - p[5] / 2)
+    for (let parts of [planeBodyParts, attackJetGearParts]) for (let p of parts) {
+        let k = aircraftModelScale
+        if (height >= 0 && (y + height < cy + p[1] * k || y >= cy + (p[1] + p[4]) * k)) continue
+        let ex = Math.max(0, Math.abs(lx - p[0] * k) - p[3] * k / 2)
+        let ez = Math.max(0, Math.abs(lz - p[2] * k) - p[5] * k / 2)
         if (margin == 0 ? ex == 0 && ez == 0 : ex * ex + ez * ez < margin * margin) return true
     }
     return false
@@ -5667,27 +6166,51 @@ function heliLocalHit(cx: number, cy: number, cz: number, yaw: number, x: number
     }
     return false
 }
-function vehicleBodyHit(kind: number, cx: number, cy: number, cz: number, yaw: number, x: number, y: number, z: number, margin: number, height: number): boolean {
-    if (y + height < cy || y >= cy + vehicleHeights[kind]) return false
+function vehicleBodyHit(kind: number, cx: number, cy: number, cz: number, yaw: number, x: number, y: number, z: number, margin: number, height: number, airType: number = 0, pitch: number = 0, roll: number = 0): boolean {
+    if (kind == 5 && airType != 0) {
+        let dx = x - cx, dz = z - cz, ly = y - cy
+        let lx = dx * Math.cos(yaw) - dz * Math.sin(yaw), lz = dx * Math.sin(yaw) + dz * Math.cos(yaw)
+        let ry = ly * Math.cos(pitch) - lz * Math.sin(pitch), pz = ly * Math.sin(pitch) + lz * Math.cos(pitch)
+        return detailedAirHit(airType, lx * Math.cos(roll) + ry * Math.sin(roll), ry * Math.cos(roll) - lx * Math.sin(roll), pz, margin, height)
+    }
+    if (y + height < cy || y >= cy + airHeight(kind, airType)) return false
     if (kind == 5 && planeDetailed(cx, cz)) return planeLocalHit(cx, cy, cz, yaw, x, y, z, margin, height)
     if (kind == 3 && heliDetailed(cx, cz)) return heliLocalHit(cx, cy, cz, yaw, x, y, z, margin, height)
-    return vehiclePointOverlap(kind, cx, cz, yaw, x, z, margin)
+    return vehiclePointOverlap(kind, cx, cz, yaw, x, z, margin, airType)
 }
 function vehiclePointOverlap(kind: number, cx: number, cz: number, yaw: number,
-    x: number, z: number, margin: number): boolean {
+    x: number, z: number, margin: number, airType: number = 0): boolean {
+    if (kind == 5 && airType != 0) {
+        let dx = x - cx, dz = z - cz
+        return detailedAirHit(airType, dx * Math.cos(yaw) - dz * Math.sin(yaw), 0, dx * Math.sin(yaw) + dz * Math.cos(yaw), margin, -1)
+    }
     if (kind == 5 && planeDetailed(cx, cz)) return planeLocalHit(cx, 0, cz, yaw, x, 0, z, margin, -1)
     if (kind == 3 && heliDetailed(cx, cz)) return heliLocalHit(cx, 0, cz, yaw, x, 0, z, margin, -1)
     let dx = x - cx, dz = z - cz
     let c = Math.cos(yaw), s = Math.sin(yaw)
-    let ex = Math.max(0, Math.abs(dx * c - dz * s) - vehicleHalfWidths[kind])
-    let ez = Math.max(0, Math.abs(dx * s + dz * c) - vehicleHalfLengths[kind])
+    let ex = Math.max(0, Math.abs(dx * c - dz * s) - airHalfWidth(kind, airType))
+    let ez = Math.max(0, Math.abs(dx * s + dz * c) - airHalfLength(kind, airType))
     if (margin == 0) return ex == 0 && ez == 0
     return ex * ex + ez * ez < margin * margin
 }
 function createVehicles() {
-    parkedVehicles.push(new ParkedVehicle(5, runwayX, runwayZ - 330, 0, vehicleHP[5], 0))
+    initDetailedAirParts()
+    parkedVehicles.push(new ParkedVehicle(5, runwayX + aircraftParkingX, runwayZ + 300, -Math.PI / 2, vehicleHP[5], 0))
+    let fighter = new ParkedVehicle(5, runwayX + aircraftParkingX, runwayZ - 200, -Math.PI / 2, vehicleHP[5], 0)
+    fighter.airType = 1; fighter.airAmmo = 4; parkedVehicles.push(fighter)
+    let bomber = new ParkedVehicle(5, runwayX + aircraftParkingX, runwayZ - 700, -Math.PI / 2, 300, 0)
+    bomber.airType = 2; bomber.airAmmo = 12; bomber.gunAmmo = 0; parkedVehicles.push(bomber)
     // One helicopter, always parked at the designated landing area.
     parkedVehicles.push(new ParkedVehicle(3, helipadX, helipadZ, 0, vehicleHP[3], 0))
+    // Designated military motor pool: MBT, light tank, and IFV/SPG.
+    let mbt = new ParkedVehicle(2, militaryBaseX - 125, militaryBaseZ - 105, 0, defaultVehicleHealth(2, 0, 0), 0)
+    mbt.groundType = 0; parkedVehicles.push(mbt)
+    let lightTank = new ParkedVehicle(2, militaryBaseX - 5, militaryBaseZ - 105, 0, defaultVehicleHealth(2, 0, 1), 0)
+    lightTank.groundType = 1; parkedVehicles.push(lightTank)
+    let ifv = new ParkedVehicle(2, militaryBaseX + 110, militaryBaseZ - 105, 0, defaultVehicleHealth(2, 0, 2), 0)
+    ifv.groundType = 2; parkedVehicles.push(ifv)
+    let supportTruck = new ParkedVehicle(4, militaryBaseX + 90, militaryBaseZ + 120, Math.PI / 2, vehicleHP[4], 0)
+    parkedVehicles.push(supportTruck)
     for (let kind of [1, 1, 1, 2, 4]) {
         for (let attempt = 0; attempt < 100; attempt++) {
             let x = randint(-450, 450)
@@ -5703,14 +6226,14 @@ function createVehicles() {
             if (barrelBlocksCharacter(x, 0, z, 40)) clear = false
             if (!clear) continue
             if (parkedVehicleAt(x, 0, z, 45)) continue
-            parkedVehicles.push(new ParkedVehicle(kind, x, z, randint(0, 628) / 100, vehicleHP[kind], 0))
+            parkedVehicles.push(new ParkedVehicle(kind, x, z, randint(0, 628) / 100, defaultVehicleHealth(kind), 0))
             break
         }
     }
 }
-function parkedVehicleAt(x: number, y: number, z: number, margin: number): boolean {
+function parkedVehicleAt(x: number, y: number, z: number, margin: number, height: number = 999): boolean {
     for (let v of parkedVehicles) {
-        if (vehicleBodyHit(v.kind, v.x, v.altitude, v.z, v.yaw, x, y, z, margin, margin > 0 ? 11 : 0)) return true
+        if (vehicleBodyHit(v.kind, v.x, v.altitude, v.z, v.yaw, x, y, z, margin, height == 999 ? (margin > 0 ? 11 : 0) : height, v.airType, v.pitch, v.roll)) return true
     }
     return false
 }
@@ -5729,6 +6252,13 @@ function nearestParked(): number {
 function selectParked(i: number) {
     let v = parkedVehicles[i]
     parkedVehicles[i] = new ParkedVehicle(vehicleKind, carX, carZ, carYaw, carHealth, carRepairAt, vehicleAltitude)
+    parkedVehicles[i].airType = planeType
+    parkedVehicles[i].airAmmo = planeBombAmmo
+    parkedVehicles[i].gunAmmo = planeGunAmmo
+    parkedVehicles[i].groundType = tankType
+    planeType = v.airType
+    planeBombAmmo = v.airAmmo; planeGunAmmo = v.gunAmmo
+    configurePlane()
     parkedVehicles[i].homeX = carHomeX
     parkedVehicles[i].homeZ = carHomeZ
     parkedVehicles[i].homeYaw = carHomeYaw
@@ -5736,17 +6266,26 @@ function selectParked(i: number) {
     parkedVehicles[i].vx = carVX
     parkedVehicles[i].vz = carVZ
     carVX = v.vx; carVZ = v.vz
+    parkedVehicles[i].pitch = planePitch
+    parkedVehicles[i].roll = planeRoll
+    planePitch = v.pitch; planeRoll = v.roll
     parkedVehicles[i].wreckFallSpeed = wreckFallSpeed
     parkedVehicles[i].wreckFalling = wreckFalling
     wreckFallSpeed = v.wreckFallSpeed
     wreckFalling = v.wreckFalling
     vehicleKind = v.kind
+    tankType = v.groundType
     carX = v.x; carZ = v.z; carYaw = v.yaw; carHealth = v.health; carRepairAt = v.repairAt
-    carHalfWidth = vehicleHalfWidths[vehicleKind]
-    carHalfLength = vehicleHalfLengths[vehicleKind]
+    carHalfWidth = airHalfWidth(vehicleKind, planeType)
+    carHalfLength = airHalfLength(vehicleKind, planeType)
     carMaxSpeed = [12, 16, 5, 18, 9, 32][vehicleKind]
     carAcceleration = [0.05, 0.12, 0.06, 0.15, 0.05, 0.18][vehicleKind]
     carTurnSpeed = [0.055, 0.085, 0.055, 0.065, 0.045, 0.035][vehicleKind]
+    if (vehicleKind == 2) {
+        carMaxSpeed = tankType == 1 ? 6.6 : tankType == 2 ? 5.8 : 5.0
+        carAcceleration = tankType == 1 ? 0.075 : tankType == 2 ? 0.065 : 0.06
+        carTurnSpeed = tankType == 1 ? 0.07 : tankType == 2 ? 0.06 : 0.055
+    }
     vehicleAltitude = v.altitude
     vehicleVerticalVelocity = 0
     vehicleGrounded = vehicleKind == 3 ? false : true
@@ -5758,6 +6297,20 @@ function vehicleBox(model: Face[], x: number, y: number, z: number, yaw: number,
     a: number, b: number, c: number, w: number, h: number, d: number, color: number) {
     addBox(model, x + a * Math.cos(yaw) + c * Math.sin(yaw), y + b,
         z - a * Math.sin(yaw) + c * Math.cos(yaw), w, h, d, yaw, color, color, color)
+}
+function tankArmor(m: Face[], x: number, y: number, z: number, yaw: number, ox: number, bottom: number, oz: number, bw: number, back: number, front: number, height: number, tw: number, topBack: number, topFront: number, color: number) {
+    let lx = [-bw, bw, bw, -bw, -tw, tw, tw, -tw]
+    let lz = [-back, -back, front, front, -topBack, -topBack, topFront, topFront]
+    let v: Vec3[] = []
+    for (let i = 0; i < 8; i++) {
+        let a = lx[i] + ox, b = lz[i] + oz
+        v.push(vertex(x + a * Math.cos(yaw) + b * Math.sin(yaw), y + bottom + (i >= 4 ? height : 0), z - a * Math.sin(yaw) + b * Math.cos(yaw)))
+    }
+    quad(m, v[0], v[1], v[5], v[4], 12)
+    quad(m, v[1], v[2], v[6], v[5], color)
+    quad(m, v[2], v[3], v[7], v[6], color)
+    quad(m, v[3], v[0], v[4], v[7], 12)
+    quad(m, v[4], v[5], v[6], v[7], color)
 }
 function heliScaledBox(model: Face[], x: number, y: number, z: number, yaw: number,
     a: number, b: number, c: number, w: number, h: number, d: number, color: number) {
@@ -5780,11 +6333,11 @@ function drawVehicleWreck(m: Face[], kind: number, x: number, y: number, z: numb
         vehicleBox(m, x, y, z, yaw, -5, 3, 8, 12, 2, 3, 14)
         vehicleBox(m, x, y, z, yaw, 3, 4, -3, 7, 3, 10, 15)
     } else if (kind == 2) {
-        // Tank: burnt tracks, heavy hull, displaced turret and short barrel.
-        for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 15, 0, 0, 9, 8, 44, 15)
-        vehicleBox(m, x, y, z, yaw, 0, 5, 0, 29, 10, 40, 11)
-        vehicleBox(m, x, y, z, yaw + 0.45, 0, 15, -2, 19, 7, 20, 15)
-        vehicleBox(m, x, y, z, yaw + 0.45, 0, 17, 14, 4, 3, 15, 14)
+        // Tank wreck: larger burnt tracks, heavy hull, displaced turret and short barrel.
+        for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 17, 0, 0, 10, 8, 48, 15)
+        vehicleBox(m, x, y, z, yaw, 0, 6, 0, 33, 11, 43, 11)
+        vehicleBox(m, x, y, z, yaw + 0.45, 0, 16, -2, 21, 8, 23, 15)
+        vehicleBox(m, x, y, z, yaw + 0.45, 0, 18, 16, 4, 3, 16, 14)
     } else if (kind == 3) {
         // Helicopter: narrow cabin, broken tail and stationary snapped rotor.
         heliScaledBox(m, x, y, z, yaw, 0, 1, 4, 10, 11, 30, 15)
@@ -5811,34 +6364,150 @@ function drawVehicleWreck(m: Face[], kind: number, x: number, y: number, z: numb
         vehicleBox(m, x, y, z, yaw, 0, 10, -25, 3, 8, 8, 15)
     }
 }
-function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: number, hp: number) {
-    if (!sphereVisible(x, y + 20, z, kind == 3 ? 85 : kind == 5 ? 65 : 42)) return
+function scaleAircraftMesh(m: Face[], x: number, y: number, z: number) {
+    let seen: Vec3[] = []
+    for (let f of m) for (let v of f.vertices) {
+        if (seen.indexOf(v) >= 0) continue
+        seen.push(v)
+        v.x = x + (v.x - x) * aircraftModelScale
+        v.y = y + (v.y - y) * aircraftModelScale
+        v.z = z + (v.z - z) * aircraftModelScale
+    }
+}
+// Faceted wheel, with shared rim vertices. Axis runs across the vehicle.
+function meshWheel(m: Face[], x: number, y: number, z: number, yaw: number, ox: number, oy: number, oz: number, r: number, w: number) {
+    let a: Vec3[] = [], b: Vec3[] = []
+    let c = Math.cos(yaw), sn = Math.sin(yaw)
+    for (let i = 0; i < 8; i++) {
+        let t = i * Math.PI / 4, zz = oz + r * Math.cos(t), yy = y + oy + r * Math.sin(t)
+        a.push(vertex(x + (ox - w / 2) * c + zz * sn, yy, z - (ox - w / 2) * sn + zz * c))
+        b.push(vertex(x + (ox + w / 2) * c + zz * sn, yy, z - (ox + w / 2) * sn + zz * c))
+    }
+    for (let i = 0; i < 8; i++) { let j = (i + 1) % 8; quad(m, a[i], a[j], b[j], b[i], 15) }
+    m.push(new Face(a, 12)); m.push(new Face(b, 12))
+}
+function vehicleMeshNear(x: number, y: number, z: number): boolean {
+    let dx = x - cameraX, dy = y - cameraY, dz = z - cameraZ
+    return dx * dx + dy * dy + dz * dz < vehicleMeshDetailDistance * vehicleMeshDetailDistance
+}
+function afterburnerFlame(m: Face[], x: number, y: number, z: number, yaw: number, ox: number, oy: number, oz: number, radius: number) {
+    let c = Math.cos(yaw), sn = Math.sin(yaw)
+    let length = 17 + 5 * Math.sin(game.runtime() / 43 + ox)
+    let tip = vertex(x + ox * c + (oz - length) * sn, y + oy, z - ox * sn + (oz - length) * c)
+    let core = vertex(x + ox * c + (oz - length * 0.55) * sn, y + oy, z - ox * sn + (oz - length * 0.55) * c)
+    for (let i = 0; i < 6; i++) {
+        let a = i * Math.PI / 3, b = (i + 1) * Math.PI / 3
+        let u = ox + Math.cos(a) * radius, v = ox + Math.cos(b) * radius
+        let p = vertex(x + u * c + oz * sn, y + oy + Math.sin(a) * radius, z - u * sn + oz * c)
+        let q = vertex(x + v * c + oz * sn, y + oy + Math.sin(b) * radius, z - v * sn + oz * c)
+        triangle(m, p, q, tip, i % 2 == 0 ? 4 : 5)
+        let r = vertex(x + (ox + Math.cos(a) * radius * 0.48) * c + (oz - 1) * sn, y + oy + Math.sin(a) * radius * 0.48, z - (ox + Math.cos(a) * radius * 0.48) * sn + (oz - 1) * c)
+        let t = vertex(x + (ox + Math.cos(b) * radius * 0.48) * c + (oz - 1) * sn, y + oy + Math.sin(b) * radius * 0.48, z - (ox + Math.cos(b) * radius * 0.48) * sn + (oz - 1) * c)
+        triangle(m, r, t, core, i % 2 == 0 ? 1 : 9)
+    }
+}
+function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: number, hp: number, pitch: number = 0, roll: number = 0, airType: number = 0, groundType: number = 0) {
+    if (!sphereVisible(x, y + 20, z, kind == 3 ? 85 : kind == 5 ? aircraftModelScale * (airType == 2 ? 85 : 65) : 42)) return
     let m: Face[] = []
+    let near = vehicleMeshNear(x, y, z) && !bombViewFarDetail()
+    if (bombViewFarDetail()) {
+        let w = kind == 1 ? 8 : kind == 5 ? 24 : 28
+        let d = kind == 5 ? 65 : kind == 1 ? 25 : 42
+        let h = kind == 1 ? 14 : kind == 4 ? 26 : 18
+        let color = hp <= 0 ? 15 : kind == 5 && airType != 0 ? (airType == 2 ? 13 : 1) : kind == 2 ? (groundType == 0 ? 13 : 7) : 11
+        addBox(m, x, y, z, w, h, d, yaw, color, color, color)
+        if (kind == 5) { scaleAircraftMesh(m, x, y, z); tiltGroundModel(m, x, y, z, yaw, pitch, roll) }
+        for (let f of m) queueFace(f)
+        return
+    }
     if (hp <= 0) {
         drawVehicleWreck(m, kind, x, y, z, yaw)
     }
     else if (kind == 1) {
-        vehicleBox(m, x, y, z, yaw, 0, 0, 10, 4, 8, 8, 15)
-        vehicleBox(m, x, y, z, yaw, 0, 0, -10, 4, 8, 8, 15)
+        if (near) {
+            meshWheel(m, x, y, z, yaw, 0, 4, 10, 4, 4)
+            meshWheel(m, x, y, z, yaw, 0, 4, -10, 4, 4)
+            tankArmor(m, x, y, z, yaw, 0, 8, 3, 4, 6, 6, 4, 2.5, 4, 3, 8)
+            for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 2, 4, 9, 1, 10, 2, 12)
+            vehicleBox(m, x, y, z, yaw, 0, 13, 11, 5, 3, 2, 1)
+        } else {
+            vehicleBox(m, x, y, z, yaw, 0, 0, 10, 4, 8, 8, 15)
+            vehicleBox(m, x, y, z, yaw, 0, 0, -10, 4, 8, 8, 15)
+        }
         vehicleBox(m, x, y, z, yaw, 0, 7, 0, 7, 6, 20, 8)
         vehicleBox(m, x, y, z, yaw, 0, 13, -4, 6, 2, 9, 15)
         vehicleBox(m, x, y, z, yaw, 0, 15, 8, 12, 2, 2, 11)
     } else if (kind == 2) {
-        for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 15, 0, 0, 9, 9, 46, 15)
-        vehicleBox(m, x, y, z, yaw, 0, 6, 0, 29, 10, 42, 7)
         let turret = inCar && vehicleKind == 2 && x == carX && z == carZ ? cameraYaw : yaw
-        vehicleBox(m, x, y, z, turret, 0, 16, 0, 21, 9, 23, 6)
-        vehicleBox(m, x, y, z, turret, 0, 20, 20, 4, 4, 28, 7)
+        let t = groundType
+        if (near && t != 0) {
+            for (let side of [-1, 1]) for (let k = -12; k <= 12; k += 8) meshWheel(m, x, y, z, yaw, side * (t == 1 ? 15 : 18), 4, k, 3.5, 1)
+            tankArmor(m, x, y, z, yaw, 0, 11, 9, t == 1 ? 10 : 13, 8, 9, 4, 8, 6, 4, t == 1 ? 7 : 11)
+        }
+        if (t == 1) {
+            // Larger RDF/LT-inspired light tank: stretched hull, compact turret, long light cannon.
+            for (let side of [-1, 1]) {
+                vehicleBox(m, x, y, z, yaw, side * 14, 0, 0, 7, 8, 46, 15)
+                vehicleBox(m, x, y, z, yaw, side * 14, 6, 0, 6, 5, 44, 13)
+            }
+            tankArmor(m, x, y, z, yaw, 0, 7, -3, 14, 12, 13, 6, 14, 8, 4, 13)
+            tankArmor(m, x, y, z, yaw, 0, 11, 10, 12, 8, 10, 4, 12, 5, 4, 13)
+            tankArmor(m, x, y, z, turret, 0, 17, 4, 13, 8, 10, 7, 10, 6, 4, 6)
+            vehicleBox(m, x, y, z, turret, 0, 19, 26, 2, 2, 36, 7)
+            vehicleBox(m, x, y, z, turret, 0, 20, -4, 8, 4, 8, 12)
+            for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 10, 11, -14, 6, 2, 12, 13)
+            for (let side of [-1, 1]) vehicleBox(m, x, y, z, turret, side * 7, 18, -1, 2, 3, 4, 15)
+        } else if (t == 2) {
+            // Larger Bradley-inspired IFV: taller troop hull, more distinct turret/autocannon and launcher box.
+            for (let side of [-1, 1]) {
+                vehicleBox(m, x, y, z, yaw, side * 16, 0, 0, 9, 9, 48, 15)
+                vehicleBox(m, x, y, z, yaw, side * 16, 8, 0, 7, 5, 46, 13)
+            }
+            vehicleBox(m, x, y, z, yaw, 0, 8, -2, 30, 12, 46, 13)
+            tankArmor(m, x, y, z, yaw, 0, 13, 7, 16, 9, 11, 5, 15, 6, 4, 13)
+            vehicleBox(m, x, y, z, yaw, 0, 18, -13, 19, 7, 14, 13)
+            tankArmor(m, x, y, z, turret, 0, 20, 4, 10, 8, 9, 6, 9, 6, 5, 6)
+            vehicleBox(m, x, y, z, turret, 0, 21, 21, 2, 2, 22, 7)
+            vehicleBox(m, x, y, z, turret, 8, 22, 2, 5, 6, 10, 12)
+            vehicleBox(m, x, y, z, turret, -9, 23, 0, 4, 4, 10, 4)
+            vehicleBox(m, x, y, z, yaw, 0, 20, -20, 12, 4, 5, 15)
+        } else {
+            // Larger Abrams-inspired MBT with broader hull and turret volume.
+            for (let side of [-1, 1]) {
+                vehicleBox(m, x, y, z, yaw, side * 17, 0, 0, 9, 10, 50, 15)
+                vehicleBox(m, x, y, z, yaw, side * 17, 8, 0, 9, 8, 48, 13)
+                for (let wheel = -20; wheel <= 20; wheel += 10)
+                    vehicleBox(m, x, y, z, yaw, side * 21, 2, wheel, 1, 5, 6, 12)
+            }
+            vehicleBox(m, x, y, z, yaw, 0, 6, -4, 33, 10, 38, 13)
+            tankArmor(m, x, y, z, yaw, 0, 11, 10, 17, 14, 14, 6, 16, 10, 4, 13)
+            tankArmor(m, x, y, z, turret, 0, 17, -3, 15, 15, 13, 10, 12, 12, 10, 13)
+            vehicleBox(m, x, y, z, turret, 0, 20, 23, 3, 3, 36, 13)
+            vehicleBox(m, x, y, z, turret, 0, 19, 7, 8, 6, 9, 12)
+            vehicleBox(m, x, y, z, turret, -6, 26, -3, 5, 1, 7, 12)
+            vehicleBox(m, x, y, z, turret, 8, 26, -6, 4, 2, 6, 15)
+        }
+    } else if (kind == 5 && airType != 0) {
+        let detail = planeDetailed(x, z)
+        drawDetailedAir(m, x, y, z, yaw, airType, detail)
+        if (!(inCar && x == carX && z == carZ) || planeGearTravel > 0.1) {
+            for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 9, 0, 0, 4, 8, 7, 15)
+            vehicleBox(m, x, y, z, yaw, 0, 0, airType == 2 ? 29 : 20, 3, 8, 5, 15)
+        }
     } else if (kind == 5) {
         let occupied = inCar && vehicleKind == 5 && x == carX && z == carZ
         let gear = occupied ? planeGearTravel : 1
         let flap = occupied ? planeFlapTravel : 0
         for (let p of planeBodyParts) vehicleBox(m, x, y, z, yaw, p[0], p[1], p[2], p[3], p[4], p[5], p[6])
+        if (near) {
+            tankArmor(m, x, y, z, yaw, 0, 15, 12, 5, 8, 8, 4, 3, 6, 3, 8)
+            tankArmor(m, x, y, z, yaw, 0, 8, 27, 4, 5, 5, 4, 2, 4, 1, 13)
+        }
         // Stylized compact jet, side intakes and dark exhaust.
         for (let side of [-1, 1]) {
             vehicleBox(m, x, y, z, yaw, side * 6, 11, 7, 4, 6, 12, 11)
             vehicleBox(m, x, y, z, yaw, side * 6, 12, 13, 3, 4, 1, 15)
-            vehicleBox(m, x, y, z, yaw, side * 16, 8 - 4 * flap, -10 - 2 * flap, 16, 2, 5, 12)
+            vehicleBox(m, x, y, z, yaw, side * 16, 8 - flapVisualDrop * flap, -10 - flapVisualSlide * flap, 16, 2, 5, 12)
             if (gear > 0.03) {
                 vehicleBox(m, x, y, z, yaw, side * (7 + 5 * gear), 7 - 6 * gear, 0, 2, 6 * gear, 2, 11)
                 vehicleBox(m, x, y, z, yaw, side * (7 + 5 * gear), 7 - 7 * gear, 0, 3, 4, 6, 15)
@@ -5852,6 +6521,10 @@ function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: num
         vehicleBox(m, x, y, z, yaw, 0, 11, -33, 5, 5, 1, 15)
     } else if (kind == 3) {
         for (let p of heliBodyParts) heliScaledBox(m, x, y, z, yaw, p[0], p[1], p[2], p[3], p[4], p[5], p[6])
+        if (near) {
+            tankArmor(m, x, y, z, yaw, 0, 23, 18, 6, 9, 8, 5, 4, 7, 4, 8)
+            vehicleBox(m, x, y, z, yaw, 0, 36, 0, 7, 6, 7, 12)
+        }
         for (let side of [-1, 1]) {
             heliScaledBox(m, x, y, z, yaw, side * 10, 5, -4, 5, 4, 10, 15)
             heliScaledBox(m, x, y, z, yaw, side * 13, 6, -4, 2, 2, 12, 12)
@@ -5863,7 +6536,17 @@ function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: num
         heliScaledBox(m, x, y, z, yaw, -2, 23, -34, 1, 1, 9, 15)
     } else {
         vehicleBox(m, x, y, z, yaw, 0, 5, 0, kind == 4 ? 28 : 22, 10, 42, kind == 4 ? 4 : 2)
-        vehicleBox(m, x, y, z, yaw, 0, 15, kind == 0 ? -5 : 5, 20, 10, 18, 9)
+        if (near) {
+            tankArmor(m, x, y, z, yaw, 0, 15, kind == 0 ? -5 : 5, 10, 9, 9, 10, 8, 7, 5, 8)
+            if (kind == 4) {
+                vehicleBox(m, x, y, z, yaw, 0, 15, -10, 26, 5, 20, 4)
+                for (let side of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 12, 20, -10, 2, 4, 20, 14)
+            }
+            for (let side of [-1, 1]) {
+                vehicleBox(m, x, y, z, yaw, side * 11, 19, 5, 3, 2, 3, 12)
+                vehicleBox(m, x, y, z, yaw, side * 7, 10, 21, 4, 3, 1, 1)
+            }
+        } else vehicleBox(m, x, y, z, yaw, 0, 15, kind == 0 ? -5 : 5, 20, 10, 18, 9)
         if (kind == 0) {
             vehicleBox(m, x, y, z, yaw, 0, 13, 13, 22, 3, 14, 2)
             vehicleBox(m, x, y, z, yaw, 0, 25, -5, 20, 2, 18, 2)
@@ -5872,7 +6555,10 @@ function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: num
                 vehicleBox(m, x, y, z, yaw, side * 8, 9, -21, 5, 3, 1, 2)
             }
         }
-        for (let side of [-1, 1]) for (let end of [-1, 1]) vehicleBox(m, x, y, z, yaw, side * 12, 0, end * 14, 6, 10, 10, 15)
+        for (let side of [-1, 1]) for (let end of [-1, 1]) {
+            if (near) meshWheel(m, x, y, z, yaw, side * 12, 5, end * 14, 5, 5)
+            else vehicleBox(m, x, y, z, yaw, side * 12, 0, end * 14, 6, 10, 10, 15)
+        }
     }
     if (kind == 3 && hp > 0 && inCar && vehicleKind == 3 && x == carX && z == carZ) {
         let cy = Math.cos(yaw), sy = Math.sin(yaw)
@@ -5893,8 +6579,13 @@ function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: num
             v.z = z - rx * sy + pz * cy
         }
     }
-    if (kind == 5 && inCar && vehicleKind == 5 && x == carX && z == carZ) {
-        tiltGroundModel(m, x, y, z, yaw, planePitch, planeRoll)
+    if (kind == 5) {
+        if (hp > 0 && x == carX && z == carZ && afterburnerActive()) {
+            if (airType == 0) afterburnerFlame(m, x, y, z, yaw, 0, 13, -33, 3.5)
+            else if (airType == 1) for (let side of [-1, 1]) afterburnerFlame(m, x, y, z, yaw, side * 8, 9, -25, 3)
+        }
+        scaleAircraftMesh(m, x, y, z)
+        tiltGroundModel(m, x, y, z, yaw, pitch, roll)
     } else if (kind != 3) {
         if (kind == vehicleKind && x == carX && z == carZ) tiltCurrentGroundModel(m)
         else {
@@ -5905,17 +6596,21 @@ function drawVehicleKind(kind: number, x: number, y: number, z: number, yaw: num
     for (let face of m) queueFace(face)
 }
 function updateSpecialVehicle() {
-    if (vehicleKind == 2 && browserEvents.MouseLeft.isPressed() && game.runtime() >= tankNextShot) {
-        tankNextShot = game.runtime() + 1100
+    if (vehicleKind == 2 && (!fullMapOpen && !mapMouseBlocked && browserEvents.MouseLeft.isPressed()) && game.runtime() >= tankNextShot) {
+        tankNextShot = game.runtime() + tankReloadTimes[tankType]
+        let shotDamage = tankType == 1 ? 95 : tankType == 2 ? 30 : 160
+        let shotRadius = rocketRadius * (tankType == 1 ? 0.7 : tankType == 2 ? 0.3 : 1)
         scareCivilians(carX, vehicleAltitude + 22, carZ, gunfirePanicRadius)
         let sy = Math.sin(cameraYaw), cy = Math.cos(cameraYaw)
         let y = vehicleAltitude + 22
         let mx = carX + sy * 36, mz = carZ + cy * 36
         let t = projectileSolidTime(carX, y, carZ, mx, y, mz)
         if (t >= 0) {
-            explodeAt(carX + (mx - carX) * t, y, carZ + (mz - carZ) * t, rocketRadius, 160, false)
+            explodeAt(carX + (mx - carX) * t, y, carZ + (mz - carZ) * t, shotRadius, shotDamage, false)
         } else {
-            explosives.push(new FlyingExplosive(mx, y, mz, sy * 18, -Math.sin(cameraPitch) * 10, cy * 18, 60, true, false))
+            let round = new FlyingExplosive(mx, y, mz, sy * 18, -Math.sin(cameraPitch) * 10, cy * 18, 60, true, false)
+            round.tankDamage = shotDamage; round.tankRadius = shotRadius
+            explosives.push(round)
         }
     }
 }
@@ -5989,6 +6684,7 @@ function drawTankSight() {
     }
     canvas.print("" + tankZoomLevels[tankZoom] + "x", 4, 4, ink)
     canvas.print(game.runtime() >= tankNextShot ? "READY" : "LOAD", 126, 4, ink)
+    canvas.print(tankType == 1 ? "LIGHT" : tankType == 2 ? "IFV" : "MBT", 4, 14, ink)
 }
 function cockpitGauge(x: number, y: number, value: number, name: string) {
     canvas.fillCircle(x, y, 10, 15)
@@ -6013,6 +6709,7 @@ let heliRocketSide = 1
 let heliRocketSpeed = 50
 // Slower fictional game projectile and bounded visual trail.
 let heliAGMSpeed = 8
+let heliAGMLife = 180
 let heliAGMTrailLength = 18
 let heliWeaponMode = 0
 let heliRocketAmmo = 38
@@ -6045,7 +6742,7 @@ function updateHeliRockets() {
             }
         }
     }
-    if (vehicleAltitude < 12 || !browserEvents.MouseLeft.isPressed() || game.runtime() < heliNextRocket) return
+    if (vehicleAltitude < 12 || !(!fullMapOpen && !mapMouseBlocked && browserEvents.MouseLeft.isPressed()) || game.runtime() < heliNextRocket) return
     if (heliWeaponMode == 0 && heliRocketAmmo <= 0 || heliWeaponMode == 1 && heliAGMAmmo <= 0) return
     let o = heliRocketOrigin(heliRocketSide)
     let d = heliRocketDirection()
@@ -6057,7 +6754,7 @@ function updateHeliRockets() {
         heliAGMAmmo -= 1
         heliNextRocket = game.runtime() + 1300
         e.guidedGame = true
-        e.life = 180
+        e.life = heliAGMLife
         e.vx = d.x * heliAGMSpeed
         e.vy = d.y * heliAGMSpeed
         e.vz = d.z * heliAGMSpeed
@@ -6153,10 +6850,10 @@ function planeGauge(x: number, y: number, v: number, label: string) {
 // Compact third-person aircraft HUD; infantry overlays are skipped.
 function drawPlaneThirdPersonHUD() {
     canvas.fillRect(2, 2, 91, 19, 15)
-    canvas.print("SPD " + Math.round(Math.abs(carSpeed) * 10) + " A" + Math.round(vehicleAltitude), 4, 4, 1)
-    canvas.print("PWR " + Math.round(planeThrottle * 100) + "% HP" + carHealth, 4, 13, 1)
+    canvas.print((planeType == 1 ? "F " : planeType == 2 ? "B " : "") + "SPD " + Math.round(measuredVehicleSpeed * 10) + " A" + Math.round(vehicleAltitude), 4, 4, 1)
+    canvas.print((afterburnerActive() ? "AB " : "PWR ") + Math.round(planeThrottle * 100) + "% HP" + carHealth, 4, 13, afterburnerActive() ? 5 : 1)
     canvas.fillRect(2, 109, 156, 11, 15)
-    canvas.print("MG:" + planeGunAmmo + " B:" + planeBombAmmo, 4, 111, 1)
+    canvas.print("MG:" + planeGunAmmo + " " + planePayloadLabel(), 4, 111, 1)
     canvas.print((planeGear ? "G:DN" : "G:UP") + (planeFlaps ? " F:ON" : " F:OFF"), 91, 111, 1)
     if (!browserEvents.Alt.isPressed()) {
         canvas.drawCircle(80, 60, 4, 15)
@@ -6165,7 +6862,8 @@ function drawPlaneThirdPersonHUD() {
         canvas.drawCircle(mx, my, 4, 15)
         canvas.drawCircle(mx, my, 3, 5)
     }
-    if (!vehicleGrounded && planeBombAmmo > 0) drawPlaneBombMarker()
+    if (!vehicleGrounded && planeType == 1) drawFighterLock()
+    else if (!vehicleGrounded && planeBombAmmo > 0) drawPlaneBombMarker()
     if (!vehicleGrounded && carSpeed < planeEffectiveStallSpeed()) {
         canvas.fillRect(63, 24, 34, 10, 15)
         canvas.print("STALL", 65, 25, 2)
@@ -6188,7 +6886,7 @@ function drawPlaneCockpit() {
     canvas.fillRect(27, 85, 106, 7, 15)
     canvas.fillRect(3, 94, 154, 25, 11)
     canvas.drawLine(28, 85, 132, 85, 12)
-    planeGauge(15, 104, Math.abs(carSpeed) / planeMaxSpeed, "SPD")
+    planeGauge(15, 104, measuredVehicleSpeed / planeMaxSpeed, "SPD")
     planeGauge(38, 104, vehicleAltitude / planeMaxAltitude, "ALT")
     planeGauge(122, 104, planeThrottle, "PWR")
     planeGauge(145, 104, (vehicleVerticalVelocity + 8) / 16, "VSI")
@@ -6211,9 +6909,11 @@ function drawPlaneCockpit() {
     canvas.print("F", 99, 95, 1)
     canvas.fillRect(105, 96, 4, 4, planeFlaps ? 7 : 12)
     canvas.print("M" + planeGunAmmo, 85, 103, 1)
-    canvas.print("B" + planeBombAmmo, 85, 110, 5)
+    canvas.print(planePayloadLabel(), 85, 110, 5)
     canvas.print(carSpeed < -0.03 && vehicleGrounded ? "REVERSE" : "THR:" + Math.round(planeThrottle * 100) + "%", 28, 5, 1)
     canvas.print("ALT:" + Math.round(vehicleAltitude), 95, 5, 1)
+    canvas.print("SPD:" + Math.round(measuredVehicleSpeed * 10), 28, 15, 1)
+    if (afterburnerActive()) canvas.print("AB", 4, 15, 5)
     if (!vehicleGrounded && carSpeed < planeEffectiveStallSpeed()) canvas.print("STALL", 65, 15, 2)
     if (!browserEvents.Alt.isPressed()) {
         canvas.drawCircle(80, 60, 5, 15)
@@ -6223,8 +6923,9 @@ function drawPlaneCockpit() {
         canvas.drawCircle(mx, my, 5, 15)
         canvas.drawCircle(mx, my, 4, 5)
     }
-    if (!vehicleGrounded && planeBombAmmo > 0) drawPlaneBombMarker()
-    else if (planeBombAmmo <= 0) canvas.print("BOMBS EMPTY", 48, 33, 5)
+    if (!vehicleGrounded && planeType == 1) drawFighterLock()
+    else if (!vehicleGrounded && planeBombAmmo > 0) drawPlaneBombMarker()
+    else if (planeBombAmmo <= 0 && planeType != 1) canvas.print("BOMBS EMPTY", 48, 33, 5)
 }
 
 function drawHeliCockpit() {
@@ -6240,7 +6941,7 @@ function drawHeliCockpit() {
     canvas.drawLine(0, 96, 159, 96, 15)
     for (let i = 0; i < 2; i++) {
         let x = 12 + i * 19
-        let value = i == 0 ? Math.abs(carSpeed) / 18 : vehicleAltitude / 350
+        let value = i == 0 ? measuredVehicleSpeed / 18 : vehicleAltitude / 350
         canvas.fillCircle(x, 105, 7, 15)
         canvas.drawCircle(x, 105, 7, 13)
         let a = 2.35 + Math.max(0, Math.min(1, value)) * 4
@@ -6289,6 +6990,18 @@ function hillSurface(x: number, z: number): number {
     }
     return best
 }
+// Edge colors are part of the terrain mesh, never a screen overlay.
+function hillBand(h: HillShape, a: number, b: number, ya: number, yb: number, color: number) {
+    let start = world.length
+    let ax = [-a, a, a, -a], az = [-a, -a, a, a]
+    let bx = [-b, b, b, -b], bz = [-b, -b, b, b]
+    for (let j = 0; j < 4; j++) {
+        let n = (j + 1) % 4
+        subdividedQuad(world, vertex(h.x + ax[j], ya, h.z + az[j]), vertex(h.x + bx[j], yb, h.z + bz[j]), vertex(h.x + bx[n], yb, h.z + bz[n]), vertex(h.x + ax[n], ya, h.z + az[n]), color)
+    }
+    for (let i = start; i < world.length; i++) world[i].hillTerrain = true
+}
+
 function createHills() {
     hills.push(new HillShape(950, -850, 430, 35))
     hills.push(new HillShape(-850, 1080, 440, 40))
@@ -6299,12 +7012,13 @@ function createHills() {
     for (let h of hills) {
         for (let k = 0; k < rings; k++) {
             let a = h.radius * k / rings, b = h.radius * (k + 1) / rings
-            let ax = [-a, a, a, -a], az = [-a, -a, a, a]
-            let bx = [-b, b, b, -b], bz = [-b, -b, b, b]
-            for (let j = 0; j < 4; j++) {
-                let n = (j + 1) % 4
-                subdividedQuad(world, vertex(h.x + ax[j], h.height * hillProfile[k], h.z + az[j]), vertex(h.x + bx[j], h.height * hillProfile[k + 1], h.z + bz[j]), vertex(h.x + bx[n], h.height * hillProfile[k + 1], h.z + bz[n]), vertex(h.x + ax[n], h.height * hillProfile[k], h.z + az[n]), 7)
-            }
+            let ya = h.height * hillProfile[k], yb = h.height * hillProfile[k + 1]
+            if (k == 1 || k == rings - 1) {
+                let edge = b - 1.5
+                let ey = ya + (yb - ya) * (edge - a) / (b - a)
+                hillBand(h, a, edge, ya, ey, 7)
+                hillBand(h, edge, b, ey, yb, 6)
+            } else hillBand(h, a, b, ya, yb, 7)
         }
     }
 }
@@ -6364,7 +7078,7 @@ function createHillNeighborhoods() {
         let route = [new Vec2(h.x, endZ), new Vec2(h.x, h.z), new Vec2(h.x, h.z + (h.z > 0 ? 90 : -90))]
         for (let i = 0; i < route.length - 1; i++) hillRoads.push([route[i], route[i + 1]])
         // Connect the approach to the existing east-west city street or airport access.
-        hillRoads.push([new Vec2(h.x, endZ), new Vec2(h.x < -1500 ? runwayX + 68 : 0, endZ)])
+        hillRoads.push([new Vec2(h.x, endZ), new Vec2(h.x < -1500 ? runwayX + 820 : 0, endZ)])
         for (let side of [-1, 1]) {
             for (let i = 0; i < 2; i++) {
                 let x = h.x + side * (65 + randint(-4, 4))
@@ -6375,7 +7089,39 @@ function createHillNeighborhoods() {
         }
     }
 }
-function drawHillRoads() {
+function drawHillGridLines() {
+    let step = cameraY > 150 ? 200 : 100
+    let segment = Math.max(20, Math.idiv(step, 4))
+    for (let h of hills) {
+        if (!sphereVisible(h.x, h.height / 2, h.z, h.radius + 20)) continue
+        let minX = Math.ceil((h.x - h.radius) / step) * step
+        let maxX = Math.floor((h.x + h.radius) / step) * step
+        for (let x = minX; x <= maxX; x += step) {
+            let prev = vertex(x, Math.max(0, hillSurface(x, h.z - h.radius)) + 0.08, h.z - h.radius)
+            for (let z = h.z - h.radius + segment; z <= h.z + h.radius; z += segment) {
+                let cur = vertex(x, Math.max(0, hillSurface(x, z)) + 0.08, z)
+                line3D(prev, cur, 6)
+                prev = cur
+            }
+            let end = vertex(x, Math.max(0, hillSurface(x, h.z + h.radius)) + 0.08, h.z + h.radius)
+            line3D(prev, end, 6)
+        }
+        let minZ = Math.ceil((h.z - h.radius) / step) * step
+        let maxZ = Math.floor((h.z + h.radius) / step) * step
+        for (let z = minZ; z <= maxZ; z += step) {
+            let prev = vertex(h.x - h.radius, Math.max(0, hillSurface(h.x - h.radius, z)) + 0.08, z)
+            for (let x = h.x - h.radius + segment; x <= h.x + h.radius; x += segment) {
+                let cur = vertex(x, Math.max(0, hillSurface(x, z)) + 0.08, z)
+                line3D(prev, cur, 6)
+                prev = cur
+            }
+            let end = vertex(h.x + h.radius, Math.max(0, hillSurface(h.x + h.radius, z)) + 0.08, z)
+            line3D(prev, end, 6)
+        }
+    }
+}
+
+function drawHillRoads(markings: boolean) {
     for (let link of hillRoads) {
         let a = link[0], b = link[1], dx = b.x - a.x, dz = b.y - a.y
         let len = Math.sqrt(dx * dx + dz * dz)
@@ -6385,13 +7131,13 @@ function drawHillRoads() {
             let ax = a.x + dx * i / count, az = a.y + dz * i / count, bx = a.x + dx * (i + 1) / count, bz = a.y + dz * (i + 1) / count
             if (!sphereVisible((ax + bx) / 2, Math.max(0, hillSurface((ax + bx) / 2, (az + bz) / 2)), (az + bz) / 2, 40)) continue
             let v0 = hillRoadVertex(ax + wx, az + wz), v1 = hillRoadVertex(bx + wx, bz + wz), v2 = hillRoadVertex(bx - wx, bz - wz), v3 = hillRoadVertex(ax - wx, az - wz)
-            queueFace(new Face([v0, v1, v2, v3], 12))
-            if (i % 2 == 0) queueFace(new Face([hillRoadVertex(ax + wx * 0.06, az + wz * 0.06), hillRoadVertex(bx + wx * 0.06, bz + wz * 0.06), hillRoadVertex(bx - wx * 0.06, bz - wz * 0.06), hillRoadVertex(ax - wx * 0.06, az - wz * 0.06)], 5))
+            if (!markings) queueFace(new Face([v0, v1, v2, v3], 12))
+            if (markings && i % 2 == 0) queueFace(new Face([hillRoadVertex(ax + wx * 0.06, az + wz * 0.06), hillRoadVertex(bx + wx * 0.06, bz + wz * 0.06), hillRoadVertex(bx - wx * 0.06, bz - wz * 0.06), hillRoadVertex(ax - wx * 0.06, az - wz * 0.06)], 5))
         }
     }
 }
 function hillRoadVertex(x: number, z: number): Vec3 {
-    return vertex(x, Math.max(0, hillSurface(x, z)) + 0.45, z)
+    return vertex(x, Math.max(0, hillSurface(x, z)) + 0.15, z)
 }
 function drawResidentialSegment(a: Vec2, b: Vec2) {
     let dx = b.x - a.x, dz = b.y - a.y
@@ -6442,6 +7188,200 @@ function updateTraffic() {
         if (Math.abs(turn) < 0.12) { t.x += dx / dist * step; t.z += dz / dist * step }
     }
 }
+// Civilian air traffic: independent looping flight paths, no weapons.
+let civilianPlaneSpeed = 9
+let civilianHeliSpeed = 4
+let civilianAirRenderDistance = 1500
+let civilianAirDetailDistance = 350
+let civilianAirRespawnDelay = 20000
+let civilianAirHealth = 150
+class CivilianAircraft {
+    public x = 0
+    public y = 0
+    public z = 0
+    public yaw = 0
+    public bank = 0
+    public health = 150
+    public vx = 0
+    public vy = 0
+    public vz = 0
+    public pitch = 0
+    public repairAt = 0
+    public crashed = false
+    public impactAt = -1000
+    constructor(public kind: number, public cx: number, public cz: number, public rx: number, public rz: number, public altitude: number, public phase: number, public direction: number, public paint: number) { }
+}
+let civilianAircraft: CivilianAircraft[] = []
+function createCivilianAircraft() {
+    civilianAircraft.push(new CivilianAircraft(5, -650, -450, 950, 720, 450, 2.2, 1, 8))
+    civilianAircraft.push(new CivilianAircraft(5, 650, 400, 1250, 900, 410, 0.6, -1, 2))
+    civilianAircraft.push(new CivilianAircraft(3, 100, -100, 480, 390, 220, 1.4, 1, 5))
+    civilianAircraft.push(new CivilianAircraft(3, -950, -1050, 420, 480, 145, 3.5, -1, 8))
+    updateCivilianAircraft()
+}
+function updateCivilianAircraft() {
+    if (fighterPulseTarget && game.runtime() >= fighterPulseAt) {
+        let a = fighterPulseTarget; fighterPulseTarget = null
+        if (a.health > 0) { hurtCivilianAircraft(a, 100); blastEffects.push(new BlastEffect(a.x, a.y + 8, a.z, 18)) }
+    }
+    for (let a of civilianAircraft) {
+        if (a.health <= 0) {
+            if (a.crashed) {
+                if (game.runtime() < a.repairAt) continue
+                a.health = civilianAirHealth; a.crashed = false
+                a.pitch = 0; a.vx = 0; a.vy = 0; a.vz = 0
+            } else {
+                let oldY = a.y
+                a.vy -= vehicleGravity
+                a.pitch = Math.max(-1.2, a.pitch - 0.018)
+                a.bank += 0.025
+                a.x += a.vx; a.z += a.vz
+                a.vx *= abandonedAirDrag; a.vz *= abandonedAirDrag
+                let floor = wreckFloor(a.x, a.z, oldY)
+                a.y = Math.max(floor, oldY + a.vy)
+                if (a.y <= floor + 0.01) {
+                    a.crashed = true; a.repairAt = game.runtime() + civilianAirRespawnDelay
+                    a.vx = 0; a.vy = 0; a.vz = 0
+                    explodeAt(a.x, a.y + 8, a.z, 75, 90, false)
+                }
+                continue
+            }
+        }
+        let speed = a.kind == 5 ? civilianPlaneSpeed : civilianHeliSpeed
+        let tx = -a.rx * Math.sin(a.phase), tz = a.rz * Math.cos(a.phase)
+        let tangentLength = Math.sqrt(tx * tx + tz * tz)
+        let oldX = a.x, oldY = a.y, oldZ = a.z
+        a.phase += a.direction * speed / Math.max(1, tangentLength)
+        if (a.phase > 2 * Math.PI) a.phase -= 2 * Math.PI
+        if (a.phase < 0) a.phase += 2 * Math.PI
+        a.x = a.cx + a.rx * Math.cos(a.phase)
+        a.z = a.cz + a.rz * Math.sin(a.phase)
+        a.y = a.altitude + Math.sin(a.phase * 2) * 14
+        a.yaw = Math.atan2(-a.rx * Math.sin(a.phase) * a.direction, a.rz * Math.cos(a.phase) * a.direction)
+        a.bank = a.direction * (a.kind == 5 ? 0.16 : 0.09)
+        a.vx = Math.sin(a.yaw) * speed; a.vz = Math.cos(a.yaw) * speed
+        a.vy = Math.abs(a.y - oldY) < 5 ? a.y - oldY : 0
+        if (carHealth > 0) civilianAirImpact(a, vehicleKind, carX, vehicleAltitude, carZ, carVX, carVZ, vehicleVerticalVelocity, null)
+        for (let v of parkedVehicles) if (v.health > 0) civilianAirImpact(a, v.kind, v.x, v.altitude, v.z, v.vx, v.vz, v.wreckFallSpeed, v)
+    }
+    for (let i = 0; i < civilianAircraft.length; i++) {
+        let a = civilianAircraft[i]
+        for (let j = i + 1; j < civilianAircraft.length; j++) {
+            let b = civilianAircraft[j]
+            if (a.health <= 0 || b.health <= 0 || game.runtime() - a.impactAt < vehicleImpactCooldown || game.runtime() - b.impactAt < vehicleImpactCooldown) continue
+            if (!civilianAirOverlap(a, b.x, b.y, b.z, b.kind)) continue
+            let speed = civilianClosingSpeed(a, b.x, b.y, b.z, b.vx, b.vy, b.vz)
+            if (speed <= 2) continue
+            a.impactAt = game.runtime(); b.impactAt = game.runtime()
+            hurtCivilianAircraft(a, collisionDamage(speed, vehicleMass[a.kind], vehicleMass[b.kind]))
+            hurtCivilianAircraft(b, collisionDamage(speed, vehicleMass[b.kind], vehicleMass[a.kind]))
+        }
+    }
+}
+function hurtCivilianAircraft(a: CivilianAircraft, damage: number) {
+    if (a.health <= 0 || damage <= 0) return
+    a.health = Math.max(0, a.health - damage)
+    if (a.health == 0) { a.crashed = false; explodeAt(a.x, a.y + 8, a.z, 55, 55, false) }
+}
+function civilianAirOverlap(a: CivilianAircraft, x: number, y: number, z: number, kind: number): boolean {
+    let dx = x - a.x, dz = z - a.z
+    let r = (a.kind == 5 ? 29 : 27) + Math.max(vehicleHalfWidths[kind], vehicleHalfLengths[kind]) * 0.75
+    return dx * dx + dz * dz < r * r && y < a.y + 24 && y + vehicleHeights[kind] > a.y - 4
+}
+function civilianClosingSpeed(a: CivilianAircraft, x: number, y: number, z: number, vx: number, vz: number, vy: number): number {
+    let dx = x - a.x, dy = y - a.y, dz = z - a.z
+    let d = Math.max(0.01, Math.sqrt(dx * dx + dy * dy + dz * dz))
+    return Math.max(0, ((a.vx - vx) * dx + (a.vy - vy) * dy + (a.vz - vz) * dz) / d)
+}
+function civilianAirImpact(a: CivilianAircraft, kind: number, x: number, y: number, z: number, vx: number, vz: number, vy: number, v: ParkedVehicle) {
+    if (a.health <= 0 || game.runtime() - a.impactAt < vehicleImpactCooldown || !civilianAirOverlap(a, x, y, z, kind)) return
+    let speed = civilianClosingSpeed(a, x, y, z, vx, vz, vy)
+    if (speed <= 2) return
+    a.impactAt = game.runtime()
+    let damage = collisionDamage(speed, vehicleMass[kind], vehicleMass[a.kind])
+    if (v) hurtParked(v, damage); else damageCar(damage)
+    hurtCivilianAircraft(a, collisionDamage(speed, vehicleMass[a.kind], vehicleMass[kind]))
+}
+// Swept local-space boxes match cabin, wings, rotor and tail.
+function civilianAirHitTime(a: CivilianAircraft, ax: number, ay: number, az: number, bx: number, by: number, bz: number): number {
+    if (a.health <= 0) return -1
+    let c = Math.cos(a.yaw), sn = Math.sin(a.yaw)
+    let x0 = (ax - a.x) * c - (az - a.z) * sn, z0 = (ax - a.x) * sn + (az - a.z) * c
+    let x1 = (bx - a.x) * c - (bz - a.z) * sn, z1 = (bx - a.x) * sn + (bz - a.z) * c
+    let y0 = ay - a.y, y1 = by - a.y
+    let boxes: number[][] = a.kind == 5 ? [[-7, 0, -25, 7, 13, 28], [-33, 2, -4, 33, 7, 12], [-12, 5, -25, 12, 21, -15]] : [[-10, -4, -9, 10, 18, 21], [-4, 7, -33, 4, 21, -9], [-29, 19, -24, 29, 24, 34]]
+    let best = 2
+    for (let b of boxes) {
+        let t = boxHitTime(x0, y0, z0, x1, y1, z1, b[0], b[1], b[2], b[3], b[4], b[5])
+        if (t >= 0 && t < best) best = t
+    }
+    return best <= 1 ? best : -1
+}
+function hitCivilianAirSegment(ax: number, ay: number, az: number, bx: number, by: number, bz: number, damage: number): boolean {
+    let best = 2, target: CivilianAircraft = null
+    for (let a of civilianAircraft) {
+        let t = civilianAirHitTime(a, ax, ay, az, bx, by, bz)
+        if (t >= 0 && t < best) { best = t; target = a }
+    }
+    if (!target) return false
+    hurtCivilianAircraft(target, damage)
+    return true
+}
+function drawCivilianAircraft() {
+    let saved = activeRenderDistance
+    if (!agmCameraActive && !planeBombView) activeRenderDistance = Math.max(saved, civilianAirRenderDistance)
+    for (let a of civilianAircraft) {
+        let x = a.x, y = a.y, z = a.z, yaw = a.yaw
+        if (!sphereVisible(x, y + 10, z, 55)) continue
+        let dx = x - cameraX, dy = y - cameraY, dz = z - cameraZ
+        let detailed = dx * dx + dy * dy + dz * dz < civilianAirDetailDistance * civilianAirDetailDistance && !bombViewFarDetail()
+        let m: Face[] = []
+        if (a.health <= 0) {
+            drawVehicleKind(a.kind, x, y, z, yaw, 0, a.pitch, a.bank)
+            continue
+        }
+        if (a.kind == 5) {
+            // White civilian propeller plane, broad straight wings, colored tail.
+            vehicleBox(m, x, y, z, yaw, 0, 0, 0, 12, 12, 50, 1)
+            vehicleBox(m, x, y, z, yaw, 0, 3, 4, 66, 3, 15, 1)
+            vehicleBox(m, x, y, z, yaw, 0, 5, -20, 24, 2, 9, a.paint)
+            vehicleBox(m, x, y, z, yaw, 0, 9, -20, 3, 12, 10, a.paint)
+            if (detailed) {
+                tankArmor(m, x, y, z, yaw, 0, 8, 10, 5, 6, 6, 5, 3, 4, 3, 8)
+                vehicleBox(m, x, y, z, yaw, 0, 4, 0, 13, 2, 42, a.paint)
+                vehicleBox(m, x, y, z, yaw, 0, 3, 25, 4, 4, 3, 11)
+                let angle = game.runtime() / 45
+                let prop: Face[] = []
+                vehicleBox(prop, x, y, z, yaw, 0, 6, 27, 20, 1, 1, 15)
+                let px = x + Math.sin(yaw) * 27, pz = z + Math.cos(yaw) * 27
+                tiltGroundModel(prop, px, y + 6, pz, yaw, 0, angle)
+                for (let f of prop) m.push(f)
+            }
+        } else {
+            // Civilian utility helicopter: large cabin, tail boom and skids.
+            vehicleBox(m, x, y, z, yaw, 0, 0, 6, 19, 17, 30, 1)
+            vehicleBox(m, x, y, z, yaw, 0, 8, -16, 5, 5, 28, a.paint)
+            vehicleBox(m, x, y, z, yaw, 0, 11, -29, 3, 10, 7, a.paint)
+            vehicleBox(m, x, y, z, yaw, 0, 18, 5, 3, 4, 3, 11)
+            let rotor = yaw + game.runtime() / 55
+            let rx = x + Math.sin(yaw) * 5, rz = z + Math.cos(yaw) * 5
+            vehicleBox(m, rx, y, rz, rotor, 0, 22, 0, 2, 1, 58, 15)
+            vehicleBox(m, rx, y, rz, rotor, 0, 22, 0, 58, 1, 2, 15)
+            if (detailed) {
+                tankArmor(m, x, y, z, yaw, 0, 8, 18, 8, 4, 4, 8, 6, 3, 1, 8)
+                vehicleBox(m, x, y, z, yaw, 0, 3, 6, 20, 3, 29, a.paint)
+                for (let side of [-1, 1]) {
+                    vehicleBox(m, x, y, z, yaw, side * 11, -4, 5, 2, 2, 31, 15)
+                    vehicleBox(m, x, y, z, yaw, side * 9, -3, 0, 2, 6, 3, 11)
+                }
+            }
+        }
+        tiltGroundModel(m, x, y, z, yaw, 0, a.bank)
+        for (let f of m) queueFace(f)
+    }
+    activeRenderDistance = saved
+}
+
 function drawBikeCockpit() {
     let steer = controller.left.isPressed() ? -7 : controller.right.isPressed() ? 7 : 0
     // Fuel tank and fork crown, with a narrow view over the bars.
@@ -6462,9 +7402,9 @@ function drawBikeCockpit() {
     canvas.fillCircle(80, 101, 12, 15)
     canvas.drawCircle(80, 101, 10, 11)
     canvas.drawCircle(80, 101, 8, 12)
-    let needle = -2.4 + Math.min(1, Math.abs(carSpeed) / 16) * 4.8
+    let needle = -2.4 + Math.min(1, measuredVehicleSpeed / 16) * 4.8
     canvas.drawLine(80, 101, 80 + Math.round(Math.sin(needle) * 7), 101 - Math.round(Math.cos(needle) * 7), 2)
-    canvas.print("" + Math.round(Math.abs(carSpeed) * 10), 74, 98, 1)
+    canvas.print("" + Math.round(measuredVehicleSpeed * 10), 74, 98, 1)
 }
 
 createWorld()
@@ -6473,22 +7413,39 @@ buildWorldChunks()
 createExplosiveBarrels()
 createVehicles()
 createNPCs()
+createCivilianAircraft()
 updateCamera()
 game.onUpdateInterval(33, function () {
+    let mapKey = browserEvents.M.isPressed()
+    if (mapKey && !lastMapKey) {
+        fullMapOpen = !fullMapOpen
+        if (fullMapOpen) { mapLeft = browserEvents.MouseLeft.isPressed(); mapRight = browserEvents.MouseRight.isPressed(); mapDragged = true; planeCursorX = 80; planeCursorY = 60 }
+        else { firstMouseMove = true; mapMouseBlocked = true }
+    }
+    lastMapKey = mapKey
+    if (mapMouseBlocked && !browserEvents.MouseLeft.isPressed() && !browserEvents.MouseRight.isPressed()) mapMouseBlocked = false
+    if (fullMapOpen) updateMapInput()
     updateCarInteraction()
     updatePosture()
     updateFreeLook()
     if (inCar) {
         let oldX = carX
         let oldZ = carZ
+        let oldAltitude = vehicleAltitude
         updateCar()
-        if (inCar && vehicleAltitude < 5) checkCarNPCCollision(oldX, oldZ)
+        if (inCar) checkCarNPCCollision(oldX, oldZ)
+        let dx = carX - oldX
+        let dz = carZ - oldZ
+        let dy = vehicleAltitude - oldAltitude
+        measuredVehicleSpeed = inCar ? Math.sqrt(dx * dx + dy * dy + dz * dz) : 0
     } else {
+        measuredVehicleSpeed = 0
         updatePlayer()
         updateJump()
     }
     updateNPCs()
     updateTraffic()
+    updateCivilianAircraft()
     updateCamera()
     updatePlayerRotation()
     updateGun()
@@ -6499,9 +7456,6 @@ game.onUpdateInterval(33, function () {
     updateBarrelPhysics()
     updateLoot()
     updateSupplyCaches()
-    let mapKey = browserEvents.M.isPressed()
-    if (mapKey && !lastMapKey) fullMapOpen = !fullMapOpen
-    lastMapKey = mapKey
     if (fullMapOpen) {
         drawFullMap()
         return
@@ -6593,6 +7547,15 @@ function drawDamageIndicator() {
         )
     }
 }
+// Always allow a shorter posture, but check overhead vehicle geometry before growing.
+function canChangePosture(next: number): boolean {
+    let height = bodyHeight(next)
+    if (height <= bodyHeight(posture)) return true
+    if (raisedOverlap(playerX, playerY, playerZ, playerRadius, height)) return false
+    if (parkedVehicleAt(playerX, playerY, playerZ, playerRadius, height)) return false
+    if (vehicleBodyHit(vehicleKind, carX, vehicleAltitude, carZ, carYaw, playerX, playerY, playerZ, playerRadius, height, planeType, planePitch, planeRoll)) return false
+    return true
+}
 function updatePosture() {
     let pressingC = browserEvents.C.isPressed()
     let pressingX = browserEvents.Z.isPressed()
@@ -6603,12 +7566,12 @@ function updatePosture() {
 
         if (pressingC && !lastC) {
             let next = posture == 1 ? 0 : 1
-            if (!raisedOverlap(playerX, playerY, playerZ, playerRadius, bodyHeight(next))) posture = next
+            if (canChangePosture(next)) posture = next
         }
 
         if (pressingX && !lastX) {
             let next = posture == 2 ? 0 : 2
-            if (!raisedOverlap(playerX, playerY, playerZ, playerRadius, bodyHeight(next))) posture = next
+            if (canChangePosture(next)) posture = next
         }
     }
 
@@ -6638,6 +7601,9 @@ function getPlayerHeight(): number {
 
     return 31
 }
+
+
+
 
 
 
